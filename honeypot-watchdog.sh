@@ -7,7 +7,8 @@
 # Safe against restart loops via container uptime grace period.
 # Supported containers: cowrie-hp, dionaea-hp, rdpy-hp,
 #                       elasticpot-hp, honeytrap-hp, conpot-hp
-# Auxiliary checks:     fluent-bit-hp, nats-leaf
+# Auxiliary checks:     fluent-bit-hp, nats-leaf, nats-jwt-agent.service
+# Disk Guard:           Enforces disk quota (85% -> 75% oldest-first cleanup)
 # ============================================================
 
 set -euo pipefail
@@ -18,6 +19,11 @@ TIMEOUT_SECS="${WATCHDOG_TIMEOUT:-$DEFAULT_TIMEOUT}"
 LOG_FILE="/var/log/honeypot-watchdog.log"
 LOCK_FILE="/var/lock/honeypot-watchdog.lock"
 MAX_LOG_SIZE=5242880 # 5 MB
+DISK_HIGH_WATERMARK="${WATCHDOG_DISK_HIGH:-85}"
+DISK_TARGET_WATERMARK="${WATCHDOG_DISK_TARGET:-75}"
+FB_STATE_DIR="${WATCHDOG_FB_STATE_DIR:-/opt/fluent-bit-hp/state}"
+LOGROTATE_CONF="${WATCHDOG_LOGROTATE_CONF:-/etc/logrotate.d/honeypot-logs}"
+DISK_ROOT_PATH="${WATCHDOG_DISK_ROOT:-/}"
 
 # Mode flags
 DRY_RUN=false
@@ -159,6 +165,176 @@ get_log_path() {
     fi
 
     echo "${mountpoint}/${rel_path}"
+}
+
+get_disk_usage_pct() {
+    local target="${DISK_ROOT_PATH:-/}"
+    local pct
+    pct=$(df -P "$target" 2>/dev/null | awk 'NR==2 {gsub("%",""); print $5}' || true)
+    if [[ "$pct" =~ ^[0-9]+$ ]]; then
+        echo "$pct"
+    else
+        echo "0"
+    fi
+}
+
+get_agent_status() {
+    if [ ! -f /etc/systemd/system/nats-jwt-agent.service ] && ! systemctl list-unit-files nats-jwt-agent.service 2>/dev/null | grep -q nats-jwt-agent; then
+        echo "not-installed"
+        return
+    fi
+    if systemctl is-active --quiet nats-jwt-agent.service 2>/dev/null; then
+        echo "active"
+    else
+        systemctl is-active nats-jwt-agent.service 2>/dev/null || echo "inactive"
+    fi
+}
+
+enforce_disk_quota() {
+    local agent_status
+    agent_status=$(get_agent_status)
+    local usage
+    usage=$(get_disk_usage_pct)
+
+    if [ "$STATUS_ONLY" = true ]; then
+        echo "-----------------------------------------------------------------------------------------------------"
+        echo "DISK & AGENT STATUS:"
+        printf "%-25s %-12s (threshold: %s%%, target: %s%%)\n" "Root Disk Usage (/):" "${usage}%" "$DISK_HIGH_WATERMARK" "$DISK_TARGET_WATERMARK"
+        printf "%-25s %-12s\n" "nats-jwt-agent.service:" "$agent_status"
+        return 0
+    fi
+
+    # 1. Ensure nats-jwt-agent.service is active when installed
+    if [ "$agent_status" != "not-installed" ] && [ "$agent_status" != "active" ]; then
+        log_msg "[ALERT] nats-jwt-agent.service is $agent_status! Starting service..."
+        if [ "$DRY_RUN" = false ]; then
+            if [ "$(id -u)" -eq 0 ]; then
+                systemctl restart nats-jwt-agent.service 2>/dev/null || systemctl start nats-jwt-agent.service 2>/dev/null || true
+            elif sudo -n true 2>/dev/null; then
+                sudo systemctl restart nats-jwt-agent.service 2>/dev/null || sudo systemctl start nats-jwt-agent.service 2>/dev/null || true
+            fi
+        else
+            log_msg "[DRY-RUN] Would restart nats-jwt-agent.service"
+        fi
+    fi
+
+    # 2. Check root disk high-watermark
+    if [ "$usage" -lt "$DISK_HIGH_WATERMARK" ]; then
+        if [ "$VERBOSE" = true ]; then
+            log_msg "[OK] Disk usage ${usage}% < high-watermark ${DISK_HIGH_WATERMARK}%."
+        fi
+        return 0
+    fi
+
+    log_msg "[DISK-GUARD] Root filesystem usage is ${usage}% (>= ${DISK_HIGH_WATERMARK}%). Cleaning oldest data down to <= ${DISK_TARGET_WATERMARK}%..."
+
+    # Phase 1: Run logrotate (copytruncate + compress) to reclaim space safely
+    if [ -f "$LOGROTATE_CONF" ] && command -v logrotate &>/dev/null; then
+        if [ "$DRY_RUN" = false ]; then
+            log_msg "[DISK-GUARD] Phase 1: Running logrotate -f $LOGROTATE_CONF"
+            if [ "$(id -u)" -eq 0 ]; then
+                logrotate -f "$LOGROTATE_CONF" 2>/dev/null || true
+            elif sudo -n true 2>/dev/null; then
+                sudo logrotate -f "$LOGROTATE_CONF" 2>/dev/null || true
+            fi
+            usage=$(get_disk_usage_pct)
+            if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%) after logrotate."
+                return 0
+            fi
+        else
+            log_msg "[DRY-RUN] Phase 1: Would run logrotate -f $LOGROTATE_CONF"
+        fi
+    fi
+
+    # Collect existing log directories and active log paths from HONEYPOTS[@]
+    local -a log_dirs=()
+    local -a active_logs=()
+    local entry volume rel_path lp ld
+    for entry in "${HONEYPOTS[@]}"; do
+        IFS=":" read -r _ _ volume rel_path <<< "$entry"
+        lp=$(get_log_path "$volume" "$rel_path")
+        active_logs+=("$lp")
+        ld=$(dirname "$lp")
+        if [ -d "$ld" ]; then
+            log_dirs+=("$ld")
+        fi
+    done
+
+    # Phase 2: Delete rotated/compressed honeypot archives oldest-first
+    if [ "${#log_dirs[@]}" -gt 0 ]; then
+        local archives
+        archives=$(find "${log_dirs[@]}" -maxdepth 1 -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.[0-9][0-9]' -o -name '*.old' -o -name '*.log.*' -o -name '*.json.*' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{$1=""; sub(/^ /,""); print}' || true)
+        if [ -n "$archives" ]; then
+            while IFS= read -r fpath; do
+                [ -n "$fpath" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 2: Would remove oldest archive $fpath"
+                else
+                    rm -f -- "$fpath" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 2: Removed oldest archive $fpath"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$archives"
+        fi
+    fi
+
+    # Phase 3: Delete oldest Fluent Bit filesystem chunk files (*.flb ONLY; NEVER delete *.db* SQLite state DBs)
+    if [ "$usage" -ge "$DISK_HIGH_WATERMARK" ] && [ -d "$FB_STATE_DIR" ]; then
+        local chunks
+        chunks=$(find "$FB_STATE_DIR" -type f -name '*.flb' -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{$1=""; sub(/^ /,""); print}' || true)
+        if [ -n "$chunks" ]; then
+            while IFS= read -r cpath; do
+                [ -n "$cpath" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 3: Would remove oldest Fluent Bit chunk $cpath"
+                else
+                    rm -f -- "$cpath" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 3: Removed oldest Fluent Bit chunk $cpath"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$chunks"
+        fi
+    fi
+
+    # Phase 4: Last resort - truncate largest active honeypot logs in place (preserving inode/permissions)
+    if [ "$usage" -ge "$DISK_HIGH_WATERMARK" ] && [ "${#active_logs[@]}" -gt 0 ]; then
+        local -a existing_logs=()
+        for lp in "${active_logs[@]}"; do
+            [ -f "$lp" ] && existing_logs+=("$lp")
+        done
+        if [ "${#existing_logs[@]}" -gt 0 ]; then
+            local sorted_active
+            sorted_active=$(stat -c '%s %n' "${existing_logs[@]}" 2>/dev/null | sort -nr | awk '{$1=""; sub(/^ /,""); print}' || true)
+            while IFS= read -r lp; do
+                [ -n "$lp" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 4: Would truncate active log $lp"
+                else
+                    truncate -s 0 "$lp" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 4: Truncated active log $lp to preserve disk space"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$sorted_active"
+        fi
+    fi
+
+    usage=$(get_disk_usage_pct)
+    if [ "$DRY_RUN" = false ] && [ "$usage" -ge "$DISK_HIGH_WATERMARK" ]; then
+        log_msg "[DISK-GUARD] Warning: Disk usage remains at ${usage}% after cleanup (non-honeypot files may be consuming space)."
+    fi
 }
 
 print_help() {
@@ -418,6 +594,9 @@ run_watchdog() {
             fi
         fi
     done
+
+    # Check JWT auto-updater agent & enforce disk quota (85% -> 75% oldest-first)
+    enforce_disk_quota
 
     if [ "$STATUS_ONLY" = true ]; then
         echo "====================================================================================================="

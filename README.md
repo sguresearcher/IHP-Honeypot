@@ -15,11 +15,12 @@ Before running the script, ensure you have the following:
 The `installation-script-2.3.sh` and `id_installation-script-2.3.sh`(indonesian language)  script automates the deployment of a comprehensive honeypot system. It is designed to be idempotent, meaning it can be run multiple times safely without causing unintended side effects.
 
 **Key Features:**
+- **Single-Phase Install:** No intermediate reboot required; designed to be idempotent and safe to re-run.
 - **Honeypots Included:** Cowrie, Dionaea, RDPy, Elasticpot, Honeytrap, Conpot.
-- **Data Shipping:** Uses Fluent Bit to parse and ship honeypot logs.
-- **NATS Integration:** Configures a NATS Leaf Node to connect to a central NATS Hub, supporting JWT authentication and optional TLS encryption.
+- **Data Shipping & Resilient Buffering:** Fluent Bit ships logs via filesystem chunks with dynamic disk buffer limits (`storage.total_limit_size` in `[OUTPUT]`, oldest chunks dropped automatically when capped) plus `logrotate` (`100M x 5`) on raw honeypot logs and global Docker `json-file` log rotation (`20m x 3`).
+- **NATS Integration & Zero-Downtime JWT Rotation:** Configures a NATS Leaf Node (`tls://` mandatory, strict CA verification, directory mount `/opt/nats-leaf/creds:/creds:ro`) alongside `tenant_jwt_agent.py` (`nats-jwt-agent.service`) for automatic zero-downtime JWT rotation without manual SSH access (with automatic Account ID pinning from active `.creds` and stuck-ACK recovery).
 - **Monitoring:** Installs and configures Zabbix Agent 2.
-- **Automated Watchdog:** Monitored via systemd timer (checks every 10 minutes); automatically restarts any honeypot container that has not produced data within 3 hours (with safe grace periods).
+- **Automated Watchdog & Disk Guard:** Systemd timer checks every 10 minutes; restarts inactive honeypots (>3h), keeps `nats-jwt-agent.service` running, and enforces a Disk Guard (`85%` high-watermark → `75%` target, cleaning oldest data first).
 
 ---
 
@@ -29,68 +30,50 @@ Before running the script, ensure you have the following ready:
 
 1. **User Privileges:** You must run the script as a regular user with `sudo` privileges. **Do NOT run the script as the `root` user.**
 2. **NATS Hub Information:**
-   - The IP address(es) of your NATS Hub.
-   - The port number for the NATS Hub (default is usually `4222`).
-3. **NATS Credentials:** Have your NATS JWT Credentials file (`.creds`) content ready to copy and paste.
-4. **TLS Configuration:**
-   - Have your CA Certificate (`.pem`) content ready to paste, or know its absolute path on the server.
+   - The IP address(es) of your NATS Hub (default: `103.19.110.151`).
+   - The port number for the NATS Hub (default: `4222`).
+3. **NATS Credentials:** Provide your tenant `.creds` via one of three options:
+   - `[1]` Paste `.creds` contents inline,
+   - `[2]` Provide path to an existing `.creds` file, or
+   - `[3]` Download from a One-Time HTTPS URL (`https://103.19.110.151:8443/<token>`) with optional SHA-256 verification.
+4. **TLS Configuration (Mandatory):**
+   - TLS (`tls://`) is required with strict CA verification. Have your NATS Hub CA Certificate (`ca.pem`) ready to paste inline or pass as a file path (reused automatically if `/opt/nats-leaf/certs/ca.pem` already exists).
 5. **Zabbix Information:** Decide on a Zabbix Hostname for this virtual machine.
 6. **Firewall:** **CRITICAL:** The script will change the SSH port to **`22888`**. Ensure your firewall (e.g., UFW, cloud provider security groups) allows incoming TCP traffic on port `22888` before you start, otherwise you will lose access to the server.
 
 ---
 
-## During Installation
+## Installation (Single-Phase)
 
-The installation happens in two phases. A system reboot is required between Phase 1 and Phase 2.
-
-### Phase 1: System Preparation
-
-1. Execute the script:
+1. Execute the script (English or Indonesian edition):
    ```bash
    ./installation-script-2.3.sh
+   # or:
+   ./id_installation-script-2.3.sh
    ```
 2. Accept the terms and conditions by typing `y`.
 3. Provide the required configuration inputs when prompted:
-   - **NATS Hub IPs:** Enter comma-separated IPs or press Enter for the default.
-
-   - **NATS Hub Port:** Enter the port or press Enter for the default.
-   - **NATS JWT Credentials:** Paste the entire contents of your `.creds` file. When finished pasting, type `EOF` on a new line and press Enter.
-   - **TLS Configuration:** Choose `Y`, choose whether to paste the CA certificate inline (`1`) or provide a file path (`2`). If this the first time you deploy the honeypot, you prefer to choose (`1`). If pasting inline, end with `EOF` on a new line and press Enter. After that, press Enter again if you want to skip TLS verification (default is `N`, recommended).
+   - **NATS Hub IPs & Port:** Press Enter for defaults (`103.19.110.151:4222`).
+   - **NATS JWT Credentials:** Reuse existing `/opt/nats-leaf/creds/leafnode.creds` if detected, or choose `[1]` inline paste (end with `EOF`), `[2]` file path, or `[3]` One-Time HTTPS URL (`:8443`).
+   - **TLS Configuration (Mandatory):** Reuse existing `/opt/nats-leaf/certs/ca.pem` if detected, or choose `[1]` inline paste (end with `EOF`) or `[2]` file path.
    - **Zabbix Hostname:** Enter the hostname for this VM.
-4. The script will update packages, configure system limits, set up a 1GB swap file, and set a flag file for Phase 2.
-5. **Reboot Prompt:** The script will ask to reboot the system. Type `y`.
-
-### Phase 2: Deploying Services
-
-1. After the server reboots, reconnect via SSH. **Remember to use the new SSH port (`22888`) if it was changed!**
-   ```bash
-   ssh -p 22888 your_user@your_server_ip
-   ```
-   *(Note: adjust the port and IP address if needed, maybe u'r first time it's still port 22 by default)*
-
-2. Run the installation script again:
-   ```bash
-   ./installation-script-2.3.sh
-   ```
-3. The script will automatically detect that Phase 1 is complete and proceed with Phase 2. It will:
-   - Install Docker (if not present).
-   - Install the Registry HTTPS CA certificate (`certs/registry-ca.crt` → `/etc/docker/certs.d/103.19.110.148:5000/ca.crt`) and remove any legacy insecure registry entry.
-   - Pull the necessary Docker images.
-   - Create Docker volumes.
-   - Start all honeypot containers.
-   - Configure and start the NATS Leaf Node.
-   - Configure and start Fluent Bit.
-   - Install and configure Zabbix Agent 2.
-   - Install and configure the Honeypot Watchdog service and timer.
+4. Wait for the single-phase setup to complete. It automatically handles:
+   - System preparation (`apt` update/upgrade, `python3`, `logrotate`, file limits, sysctl, 1GB swap).
+   - Docker installation, `/etc/docker/daemon.json` global log rotation (`20m x 3`), and scoped Registry HTTPS CA (`certs/registry-ca.crt` → `/etc/docker/certs.d/103.19.110.148:5000/ca.crt`, cleaning any legacy `insecure-registries`).
+   - SSH port change to `22888` (active session preserved).
+   - Pulling images, creating volumes, and starting all 6 honeypot containers.
+   - Configuring & starting `nats-leaf` (`tls://`, directory-mounted `/opt/nats-leaf/creds:/creds:ro`) and `nats-jwt-agent.service` (`tenant_jwt_agent.py`).
+   - Configuring & starting `fluent-bit-hp` with dynamic disk buffer cap (`~40%` of free disk, clamped `1G`–`10G`).
+   - Installing Zabbix Agent 2, `/etc/logrotate.d/honeypot-logs`, and `honeypot-watchdog.timer`.
 
 ---
 
 ## Post-Installation
 
-Once Phase 2 completes, the script will output a final status summary. Review this carefully.
+Once installation completes, review the printed status summary.
 
 1. **Verify Services:**
-   Check the output of `=== Running Containers ===`. You should see the following containers listed with an `Up` and `Healthy` status:
+   Check the output of `=== Running Containers ===`. You should see all 8 containers listed as `Up`:
    - `cowrie-hp`
    - `dionaea-hp`
    - `rdpy-hp`
@@ -100,18 +83,17 @@ Once Phase 2 completes, the script will output a final status summary. Review th
    - `nats-leaf`
    - `fluent-bit-hp`
 
-2. **Verify NATS Connection:**
-   Review the `=== NATS Leaf Connection ===` section in the output. Look for lines indicating a successful connection to the NATS Hub (e.g., `connected`). If there are TLS or credential errors, they will appear here.
-   To check manually later:
+2. **Verify NATS Connection & Auto-Rotation Agent:**
    ```bash
    sudo docker logs nats-leaf
+   systemctl status nats-jwt-agent.service
    ```
 
-3. **Verify Log Shipping:**
-   Check the `=== Fluent Bit Status ===` output to ensure it started without critical errors.
-   To check manually later:
+3. **Verify Log Shipping & Disk Protection:**
    ```bash
    sudo docker logs fluent-bit-hp
+   cat /etc/docker/daemon.json
+   cat /etc/logrotate.d/honeypot-logs
    ```
 
 4. **Verify Zabbix Agent:**
@@ -120,10 +102,10 @@ Once Phase 2 completes, the script will output a final status summary. Review th
    systemctl status zabbix-agent2
    ```
 
-5. **Verify Honeypot Watchdog:**
-   Check the watchdog status and timer:
+5. **Verify Honeypot Watchdog & Disk Guard:**
+   Check the watchdog status, disk usage threshold, and timer:
    ```bash
-   # View formatted honeypot activity table
+   # View formatted honeypot activity, disk usage & JWT agent status
    sudo honeypot-watchdog --status
 
    # Check systemd timer status (runs every 10 min)
@@ -134,16 +116,13 @@ Once Phase 2 completes, the script will output a final status summary. Review th
    ```
 
 6. **Subsequent Logins:**
-   Remember that your SSH port is now `22888`. All future SSH connections must specify this port.
+   Remember that your SSH port is now `22888`. All future SSH connections must specify this port:
+   ```bash
+   ssh -p 22888 your_user@your_server_ip
+   ```
 
-7. **Idempotency:**
-   If a container stops or configuration needs to be refreshed (like updating NATS credentials), you can safely run the script again (`./installation-script-2.3.sh`). It will skip steps that are already completed and recreate containers with the latest configuration.
-
-Note* :
-If you want to go back to phase 1, use this command: 
-```bash
-./installation-script-2.3.sh --phase1
-```
+7. **Idempotency & Cache Safety:**
+   If a container stops or configuration needs to be refreshed, you can safely re-run `./installation-script-2.3.sh`. Non-secret Hub/TLS/Zabbix settings are cached in `/var/honeypot_env.cache` (private NKey credentials are **not** cached there, and existing rotated credentials at `/opt/nats-leaf/creds/leafnode.creds` are always preserved unless replaced explicitly).
 
 # Honeypot Port Mapping
 

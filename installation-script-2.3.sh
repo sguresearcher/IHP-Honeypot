@@ -6,7 +6,8 @@
 # Fix: cleanup old containers by port (random Docker names)
 # + TLS support for connection to NATS Hub (CA cert)
 # + HTTPS Registry TLS (scoped CA cert in /etc/docker/certs.d, no insecure-registries)
-# + Malware Uploader (dionaea binaries → NATS JetStream Object Store)
+# + Zero-Downtime NATS JWT Auto-Rotation Agent (tenant_jwt_agent.py)
+# + Automated Watchdog, Logrotate & Disk Guard (85% -> 75%)
 # + Single-phase install — no reboot required
 # ============================================================
 
@@ -122,6 +123,8 @@ step "[STEP 2/13] CONFIGURATION INPUT"
 
 ENV_CACHE="/var/honeypot_env.cache"
 USE_CACHE=false
+DEFAULT_CREDS_FILE="/opt/nats-leaf/creds/leafnode.creds"
+DEFAULT_CA_FILE="/opt/nats-leaf/certs/ca.pem"
 
 if [ -f "$ENV_CACHE" ]; then
     echo ""
@@ -137,11 +140,31 @@ if [ -f "$ENV_CACHE" ]; then
             warn "Cannot read $ENV_CACHE — permission issue"
         fi
         USE_CACHE=true
-        LEAF_CREDS_CONTENT=$(echo "$LEAF_CREDS_B64" | base64 -d)
-        if [ "$NATS_TLS_ENABLED" = "true" ]; then
-            TLS_CA_CONTENT=$(echo "$TLS_CA_B64" | base64 -d)
+        # Enforce mandatory TLS even if previous cache had TLS disabled
+        USE_TLS="Y"
+        NATS_TLS_ENABLED="true"
+        NATS_URL_SCHEME="tls"
+        TLS_SKIP_VERIFY="false"
+
+        # Always prefer live on-disk credentials so rotated JWTs are never overwritten by stale cache
+        if sudo test -s "$DEFAULT_CREDS_FILE" 2>/dev/null; then
+            LEAF_CREDS_CONTENT=$(sudo cat "$DEFAULT_CREDS_FILE")
+            log "Existing on-disk credentials preserved from: ${DEFAULT_CREDS_FILE}."
+        elif [[ -n "${LEAF_CREDS_B64:-}" ]]; then
+            LEAF_CREDS_CONTENT=$(echo "$LEAF_CREDS_B64" | base64 -d)
+            log "Credentials loaded from legacy cache."
+        else
+            die "No credentials found at ${DEFAULT_CREDS_FILE} or in cache. Re-run and answer 'n' to reuse previous configuration."
         fi
-        log "Previous configuration successfully loaded from $ENV_CACHE."
+
+        if [[ -n "${TLS_CA_B64:-}" ]]; then
+            TLS_CA_CONTENT=$(echo "$TLS_CA_B64" | base64 -d)
+        elif sudo test -s "$DEFAULT_CA_FILE" 2>/dev/null; then
+            TLS_CA_CONTENT=$(sudo cat "$DEFAULT_CA_FILE")
+        else
+            die "TLS CA certificate not found in cache or ${DEFAULT_CA_FILE}. Re-run and answer 'n' to reuse previous configuration."
+        fi
+        log "Previous configuration successfully loaded from $ENV_CACHE (TLS enforced)."
     fi
 fi
 
@@ -156,7 +179,6 @@ NATS_HOSTS=${NATS_HOSTS:-"103.19.110.151"}
 read -p "NATS Hub Port [default: 4222]: " NATS_PORT
 NATS_PORT=${NATS_PORT:-"4222"}
 LEAF_CREDS_CONTENT=""
-DEFAULT_CREDS_FILE="/opt/nats-leaf/creds/leafnode.creds"
 echo ""
 echo "╔══════════════════════════════════════╗"
 echo "║      NATS JWT Credentials            ║"
@@ -172,8 +194,8 @@ if sudo test -s "$DEFAULT_CREDS_FILE" 2>/dev/null; then
             warn "File ${DEFAULT_CREDS_FILE} is empty — please provide credentials manually."
             LEAF_CREDS_CONTENT=""
         else
-            if ! grep -q "BEGIN NATS USER JWT" <<< "$LEAF_CREDS_CONTENT"; then
-                warn "File ${DEFAULT_CREDS_FILE} does not contain 'BEGIN NATS USER JWT' — verify its contents if NATS connection fails."
+            if ! grep -q "BEGIN NATS USER JWT" <<< "$LEAF_CREDS_CONTENT" || ! grep -q "BEGIN USER NKEY SEED" <<< "$LEAF_CREDS_CONTENT"; then
+                warn "File ${DEFAULT_CREDS_FILE} is missing expected JWT/NKEY headers — verify its contents if NATS connection fails."
             fi
             log "Credentials loaded from existing file: ${DEFAULT_CREDS_FILE}."
         fi
@@ -185,17 +207,63 @@ if [[ -z "$(echo -n "$LEAF_CREDS_CONTENT" | tr -d '[:space:]')" ]]; then
     echo "[?] NATS Credentials Source"
     echo "    [1] Paste credentials (.creds) contents directly (inline)"
     echo "    [2] Provide path to an existing .creds file"
-    read -p "    Choose [1/2, default: 1]: " CREDS_CHOICE
+    echo "    [3] Download from One-Time HTTPS URL (e.g. https://103.19.110.151:8443/<token>)"
+    read -p "    Choose [1/2/3, default: 1]: " CREDS_CHOICE
     CREDS_CHOICE=${CREDS_CHOICE:-"1"}
 
     if [[ "$CREDS_CHOICE" == "2" ]]; then
         read -p "    Credentials file path (.creds): " CREDS_PATH
         sudo test -f "$CREDS_PATH" || die "Credentials file not found: ${CREDS_PATH}"
         LEAF_CREDS_CONTENT=$(sudo cat "$CREDS_PATH")
-        if ! grep -q "BEGIN NATS USER JWT" <<< "$LEAF_CREDS_CONTENT"; then
-            warn "File ${CREDS_PATH} does not contain 'BEGIN NATS USER JWT' — verify its contents if NATS connection fails."
+        if ! grep -q "BEGIN NATS USER JWT" <<< "$LEAF_CREDS_CONTENT" || ! grep -q "BEGIN USER NKEY SEED" <<< "$LEAF_CREDS_CONTENT"; then
+            warn "File ${CREDS_PATH} is missing expected JWT/NKEY headers — verify its contents if NATS connection fails."
         fi
         log "Credentials read from: ${CREDS_PATH}"
+    elif [[ "$CREDS_CHOICE" == "3" ]]; then
+        read -p "    One-Time HTTPS URL (:8443): " CREDS_URL
+        CREDS_URL=$(echo "$CREDS_URL" | xargs)
+        if [[ ! "$CREDS_URL" =~ ^https://[^[:space:]]+$ ]]; then
+            die "Invalid One-Time URL '${CREDS_URL}'. Must start with https://"
+        fi
+        read -p "    Optional SHA-256 checksum (press Enter to skip): " EXPECTED_CREDS_SHA256
+        EXPECTED_CREDS_SHA256=$(echo "$EXPECTED_CREDS_SHA256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+
+        if ! command -v curl &>/dev/null; then
+            log "Installing curl to download credentials..."
+            sudo apt-get update -y >/dev/null && sudo apt-get install -y curl >/dev/null || die "Failed to install curl."
+        fi
+
+        TMP_CREDS=$(mktemp /tmp/nats-creds.XXXXXX)
+        chmod 600 "$TMP_CREDS"
+        rc=0
+        curl -fsSL --max-time 20 -o "$TMP_CREDS" "$CREDS_URL" 2>/dev/null || rc=$?
+        if [[ "$rc" -eq 60 ]]; then
+            warn "One-time server uses a self-signed TLS certificate; retrying with -k..."
+            rc=0
+            curl -fsSLk --max-time 20 -o "$TMP_CREDS" "$CREDS_URL" || rc=$?
+        fi
+        if [[ "$rc" -ne 0 ]] || [[ ! -s "$TMP_CREDS" ]]; then
+            rm -f "$TMP_CREDS"
+            die "Failed to download credentials from ${CREDS_URL} (curl exit: ${rc}). Token may be expired or already consumed."
+        fi
+
+        if ! grep -q '^-----BEGIN NATS USER JWT-----$' "$TMP_CREDS" || ! grep -q '^-----BEGIN USER NKEY SEED-----$' "$TMP_CREDS"; then
+            rm -f "$TMP_CREDS"
+            die "Downloaded content from ${CREDS_URL} is not a valid NATS .creds file!"
+        fi
+
+        if [[ -n "$EXPECTED_CREDS_SHA256" ]]; then
+            ACTUAL_CREDS_SHA256=$(sha256sum "$TMP_CREDS" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+            if [[ "$ACTUAL_CREDS_SHA256" != "$EXPECTED_CREDS_SHA256" ]]; then
+                rm -f "$TMP_CREDS"
+                die "Credentials SHA-256 mismatch (expected ${EXPECTED_CREDS_SHA256}, got ${ACTUAL_CREDS_SHA256})."
+            fi
+            log "Credentials SHA-256 checksum verified."
+        fi
+
+        LEAF_CREDS_CONTENT=$(cat "$TMP_CREDS")
+        rm -f "$TMP_CREDS"
+        log "Credentials downloaded and validated from One-Time URL."
     else
         echo ""
         echo "    Please COPY the entire contents of this Tenant's credentials (.creds) file."
@@ -209,6 +277,9 @@ if [[ -z "$(echo -n "$LEAF_CREDS_CONTENT" | tr -d '[:space:]')" ]]; then
             LEAF_CREDS_CONTENT+="$line"$'\n'
         done
         echo "    --------------------------------------------------------"
+        if ! grep -q "BEGIN NATS USER JWT" <<< "$LEAF_CREDS_CONTENT" || ! grep -q "BEGIN USER NKEY SEED" <<< "$LEAF_CREDS_CONTENT"; then
+            warn "Pasted credentials are missing expected JWT/NKEY headers — verify its contents if NATS connection fails."
+        fi
         log "Credentials successfully read (inline)."
     fi
 fi
@@ -216,30 +287,37 @@ fi
 if [[ -z "$(echo -n "$LEAF_CREDS_CONTENT" | tr -d '[:space:]')" ]]; then
     die "Credentials must not be empty!"
 fi
+LEAF_CREDS_CONTENT=$(printf '%s\n' "$LEAF_CREDS_CONTENT" | tr -d '\r')
 
 # ============================================================
-# INPUT TLS CONFIGURATION
+# INPUT TLS CONFIGURATION (MANDATORY)
 # ============================================================
 
 echo ""
 echo "╔══════════════════════════════════════╗"
-echo "║      TLS Configuration               ║"
+echo "║      TLS Configuration (Required)    ║"
 echo "╚══════════════════════════════════════╝"
-echo "    TLS encrypts the connection between the leaf node and the NATS Hub."
-echo "    You need the CA certificate from the NATS Hub server."
+echo "    TLS is MANDATORY for NATS Hub leafnode connections (tls://)."
+echo "    You need the CA certificate (ca.pem) from the NATS Hub server."
 echo ""
-read -p "Enable TLS to NATS Hub? [Y/n, default: Y]: " USE_TLS
-USE_TLS=${USE_TLS:-"Y"}
 
-NATS_TLS_ENABLED=false
+USE_TLS="Y"
+NATS_TLS_ENABLED=true
 TLS_CA_CONTENT=""
 TLS_SKIP_VERIFY=false
-NATS_URL_SCHEME="nats"
+NATS_URL_SCHEME="tls"
 
-if [[ "$USE_TLS" =~ ^[Yy]$ ]]; then
-    NATS_TLS_ENABLED=true
-    NATS_URL_SCHEME="tls"
+if sudo test -s "$DEFAULT_CA_FILE" 2>/dev/null; then
+    echo "    Existing CA certificate detected at: ${DEFAULT_CA_FILE}"
+    read -p "    Use existing ${DEFAULT_CA_FILE}? [Y/n, default: Y]: " USE_EXISTING_CA
+    USE_EXISTING_CA=${USE_EXISTING_CA:-"Y"}
+    if [[ "$USE_EXISTING_CA" =~ ^[Yy]$ ]]; then
+        TLS_CA_CONTENT=$(sudo cat "$DEFAULT_CA_FILE")
+        log "CA cert loaded from existing file: ${DEFAULT_CA_FILE}."
+    fi
+fi
 
+if [[ -z "$(echo -n "$TLS_CA_CONTENT" | tr -d '[:space:]')" ]]; then
     echo ""
     echo "[?] CA Certificate Source"
     echo "    [1] Paste CA cert contents directly (inline)"
@@ -249,8 +327,8 @@ if [[ "$USE_TLS" =~ ^[Yy]$ ]]; then
 
     if [[ "$TLS_CERT_CHOICE" == "2" ]]; then
         read -p "    CA cert file path (.pem): " CA_CERT_PATH
-        [[ -f "$CA_CERT_PATH" ]] || die "CA cert file not found: ${CA_CERT_PATH}"
-        TLS_CA_CONTENT=$(cat "$CA_CERT_PATH")
+        sudo test -f "$CA_CERT_PATH" || die "CA cert file not found: ${CA_CERT_PATH}"
+        TLS_CA_CONTENT=$(sudo cat "$CA_CERT_PATH")
         log "CA cert read from: ${CA_CERT_PATH}"
     else
         echo ""
@@ -264,25 +342,27 @@ if [[ "$USE_TLS" =~ ^[Yy]$ ]]; then
             TLS_CA_CONTENT+="$line"$'\n'
         done
         echo "    --------------------------------------------------------"
-
-        if [[ -z "$(echo -n "$TLS_CA_CONTENT" | tr -d '[:space:]')" ]]; then
-            die "CA certificate must not be empty!"
-        fi
         log "CA cert successfully read (inline)."
     fi
-
-    echo ""
-    read -p "    Skip TLS verification (not recommended, for dev only)? [y/N, default: N]: " TLS_SKIP_INPUT
-    TLS_SKIP_INPUT=${TLS_SKIP_INPUT:-"N"}
-    if [[ "$TLS_SKIP_INPUT" =~ ^[Yy]$ ]]; then
-        TLS_SKIP_VERIFY=true
-        warn "TLS verification disabled (insecure_skip_verify). For testing only!"
-    fi
-
-    log "TLS enabled (URL scheme: ${NATS_URL_SCHEME}://)."
-else
-    log "TLS disabled. Plain connection without encryption."
 fi
+
+if [[ -z "$(echo -n "$TLS_CA_CONTENT" | tr -d '[:space:]')" ]]; then
+    die "CA certificate must not be empty!"
+fi
+TLS_CA_CONTENT=$(printf '%s\n' "$TLS_CA_CONTENT" | tr -d '\r')
+if grep -q "PRIVATE KEY" <<< "$TLS_CA_CONTENT"; then
+    die "Invalid CA certificate: contains a PRIVATE KEY."
+fi
+if ! grep -q "BEGIN CERTIFICATE" <<< "$TLS_CA_CONTENT"; then
+    die "Invalid CA certificate: missing BEGIN CERTIFICATE."
+fi
+if command -v openssl &>/dev/null; then
+    if ! openssl x509 -noout >/dev/null 2>&1 <<< "$TLS_CA_CONTENT"; then
+        die "Invalid CA certificate: openssl x509 verification failed."
+    fi
+fi
+
+log "TLS enforced (URL scheme: ${NATS_URL_SCHEME}://, strict CA verification enabled)."
 
 
 
@@ -297,7 +377,7 @@ echo "╚═══════════════════════�
 read -p "Zabbix Hostname (name of this VM): " ZABBIX_HOSTNAME
 [[ -n "$ZABBIX_HOSTNAME" ]] || die "Zabbix hostname must not be empty."
 
-    # Save to cache
+    # Save non-secret config cache (never persist private NKey credentials on disk)
     sudo touch "$ENV_CACHE"
     sudo chown "$USER":"$USER" "$ENV_CACHE"
     chmod 600 "$ENV_CACHE"
@@ -309,12 +389,9 @@ NATS_TLS_ENABLED="${NATS_TLS_ENABLED}"
 NATS_URL_SCHEME="${NATS_URL_SCHEME}"
 TLS_SKIP_VERIFY="${TLS_SKIP_VERIFY}"
 ZABBIX_HOSTNAME="${ZABBIX_HOSTNAME}"
-LEAF_CREDS_B64="$(echo "$LEAF_CREDS_CONTENT" | base64 -w 0)"
+TLS_CA_B64="$(echo "$TLS_CA_CONTENT" | base64 -w 0)"
 EOF
-    if [ "$NATS_TLS_ENABLED" = "true" ]; then
-        echo "TLS_CA_B64=\"$(echo "$TLS_CA_CONTENT" | base64 -w 0)\"" | sudo tee -a "$ENV_CACHE" >/dev/null
-    fi
-    log "New configuration saved to $ENV_CACHE."
+    log "Configuration saved to $ENV_CACHE (private credentials excluded)."
 
 fi # end USE_CACHE = false
 
@@ -369,7 +446,7 @@ log "Running apt-get upgrade (non-interactive, needrestart suppressed)..."
 sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 \
     apt-get upgrade -y \
     -o Dpkg::Options::="--force-confnew"
-sudo apt-get install -y psmisc iproute2 curl &>/dev/null || true
+sudo apt-get install -y psmisc iproute2 curl python3 logrotate &>/dev/null || true
 
 # --- Limits ---
 LIMITS_CONF="/etc/security/limits.conf"
@@ -526,30 +603,57 @@ sudo install -m 0644 "${CA_SOURCE}" "${REGISTRY_CA_DEST}"
 [[ -n "${CA_TMP}" ]] && rm -f "${CA_TMP}"
 log "Registry HTTPS CA certificate installed at ${REGISTRY_CA_DEST}."
 
-if [[ -f "$DAEMON_JSON" ]] && sudo grep -qF "$REGISTRY_IP" "$DAEMON_JSON" 2>/dev/null; then
-    log "Removing legacy insecure-registries entry for ${REGISTRY_IP} from ${DAEMON_JSON}..."
-    if command -v python3 &>/dev/null; then
-        sudo python3 - "$DAEMON_JSON" "$REGISTRY_IP" <<'PYEOF'
-import json, sys
+if command -v python3 &>/dev/null; then
+    DAEMON_CHANGED=$(sudo python3 - "$DAEMON_JSON" "$REGISTRY_IP" <<'PYEOF'
+import json, os, sys
+
 path, reg = sys.argv[1], sys.argv[2]
-with open(path, "r", encoding="utf-8") as f:
-    data = json.load(f)
-ins = data.get("insecure-registries")
+orig_raw = ""
+data = {}
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        orig_raw = f.read()
+    if orig_raw.strip():
+        data = json.loads(orig_raw)
+
+updated = json.loads(json.dumps(data))
+
+# Remove legacy insecure-registries entry for our HTTPS registry
+ins = updated.get("insecure-registries")
 if isinstance(ins, list):
     ins = [x for x in ins if x != reg]
     if ins:
-        data["insecure-registries"] = ins
+        updated["insecure-registries"] = ins
     else:
-        data.pop("insecure-registries", None)
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
+        updated.pop("insecure-registries", None)
+
+# Enforce global Docker container log rotation (stdout/stderr operational logs only)
+updated["log-driver"] = "json-file"
+log_opts = updated.get("log-opts")
+if not isinstance(log_opts, dict):
+    log_opts = {}
+log_opts["max-size"] = "20m"
+log_opts["max-file"] = "3"
+updated["log-opts"] = log_opts
+
+if updated != data or not os.path.exists(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(updated, f, indent=2)
+        f.write("\n")
+    print("CHANGED")
+else:
+    print("UNCHANGED")
 PYEOF
+)
+    if [[ "$DAEMON_CHANGED" == *"CHANGED"* ]]; then
         sudo systemctl restart docker
-        log "Removed ${REGISTRY_IP} from insecure-registries and restarted Docker."
+        log "Updated ${DAEMON_JSON} (Docker log rotation 20m x 3, cleaned insecure-registries) and restarted Docker."
     else
-        warn "python3 not found — please remove ${REGISTRY_IP} from insecure-registries in ${DAEMON_JSON} manually and restart Docker."
+        info "${DAEMON_JSON} already configured with Docker log rotation."
     fi
+else
+    warn "python3 not found — please ensure ${DAEMON_JSON} has log-driver json-file (20m x 3) and no insecure-registries for ${REGISTRY_IP}."
 fi
 
 # ============================================================
@@ -642,7 +746,7 @@ done
 # ============================================================
 step "[STEP 8/13] CREATING DOCKER VOLUMES"
 
-VOLUMES=("cowrie-var" "cowrie-etc" "gridpot" "elasticpot" "dionaea" "honeytrap-data" "conpot-data")
+VOLUMES=("cowrie-var" "cowrie-etc" "gridpot" "elasticpot" "dionaea" "honeytrap-data" "conpot-data" "rdpy")
 
 log "Creating Docker volumes..."
 for vol in "${VOLUMES[@]}"; do
@@ -749,10 +853,30 @@ NATS_DIR="/opt/nats-leaf"
 sudo mkdir -p "${NATS_DIR}"
 sudo mkdir -p "${NATS_DIR}/certs"
 sudo mkdir -p "${NATS_DIR}/creds"
+sudo chmod 700 "${NATS_DIR}/creds"
 
-echo "$LEAF_CREDS_CONTENT" | sudo tee "${NATS_DIR}/creds/leafnode.creds" >/dev/null
-sudo chmod 600 "${NATS_DIR}/creds/leafnode.creds"
-log "Credentials saved to: ${NATS_DIR}/creds/leafnode.creds"
+CREDS_DEST="${NATS_DIR}/creds/leafnode.creds"
+NEW_CREDS_NORM=$(printf '%s\n' "$LEAF_CREDS_CONTENT" | tr -d '\r')
+EXISTING_CREDS_NORM=""
+if sudo test -s "$CREDS_DEST" 2>/dev/null; then
+    EXISTING_CREDS_NORM=$(sudo cat "$CREDS_DEST" | tr -d '\r')
+fi
+if [[ "$NEW_CREDS_NORM" == "$EXISTING_CREDS_NORM" ]]; then
+    sudo chmod 600 "$CREDS_DEST"
+    log "Credentials unchanged at: ${CREDS_DEST}"
+else
+    TMP_CREDS_DEST=$(sudo mktemp "${NATS_DIR}/creds/.tmp-leafnode.XXXXXX")
+    printf '%s\n' "$NEW_CREDS_NORM" | sudo tee "$TMP_CREDS_DEST" >/dev/null
+    sudo chmod 600 "$TMP_CREDS_DEST"
+    sudo mv -f "$TMP_CREDS_DEST" "$CREDS_DEST"
+    log "Credentials saved atomically to: ${CREDS_DEST}"
+fi
+
+# Scrub any legacy cached private credentials from older installer versions
+if [[ -f "$ENV_CACHE" ]] && sudo grep -q '^LEAF_CREDS_B64=' "$ENV_CACHE" 2>/dev/null; then
+    sudo sed -i '/^LEAF_CREDS_B64=/d' "$ENV_CACHE"
+    log "Removed legacy cached credentials from ${ENV_CACHE}."
+fi
 
 # ============================================================
 # SAVE CA CERT (if TLS is enabled)
@@ -762,9 +886,13 @@ TLS_BLOCK=""
 NATS_CERTS_VOLUME_ARG=""
 
 if [[ "$NATS_TLS_ENABLED" == "true" ]]; then
-    echo "$TLS_CA_CONTENT" | sudo tee "${NATS_DIR}/certs/ca.pem" >/dev/null
-    sudo chmod 644 "${NATS_DIR}/certs/ca.pem"
-    log "CA cert saved to: ${NATS_DIR}/certs/ca.pem"
+    CA_DEST="${NATS_DIR}/certs/ca.pem"
+    NEW_CA_NORM=$(printf '%s\n' "$TLS_CA_CONTENT" | tr -d '\r')
+    TMP_CA_DEST=$(sudo mktemp "${NATS_DIR}/certs/.tmp-ca.XXXXXX")
+    printf '%s\n' "$NEW_CA_NORM" | sudo tee "$TMP_CA_DEST" >/dev/null
+    sudo chmod 644 "$TMP_CA_DEST"
+    sudo mv -f "$TMP_CA_DEST" "$CA_DEST"
+    log "CA cert saved to: ${CA_DEST}"
 
     # TLS block for NATS leaf config
     if [[ "$TLS_SKIP_VERIFY" == "true" ]]; then
@@ -794,7 +922,7 @@ for host in "${HOSTS[@]}"; do
     }"
 done
 
-# Write config (always re-generate so the latest credentials are always used)
+# Write config (always re-generate so the latest settings are always used)
 sudo tee "${NATS_DIR}/nats-leaf.conf" > /dev/null <<LEAFEOF
 # NATS Leaf Node — Honeypot VM: ${VM_ID}
 # Generated: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -808,7 +936,7 @@ http: 0.0.0.0:8222
 max_payload: 524288
 max_connections: 100
 write_deadline: "3s"
-jetstream: true
+# JetStream runs on the central NATS Hub; omit local jetstream here to prevent JetStream denied warnings.
 
 leafnodes {
   remotes [${LEAF_REMOTES}
@@ -836,10 +964,12 @@ log "Starting NATS Leaf Node..."
 sudo docker run -d \
     --name nats-leaf \
     --restart unless-stopped \
+    --log-opt max-size=20m \
+    --log-opt max-file=3 \
     -p 127.0.0.1:4222:4222 \
     -p 127.0.0.1:8222:8222 \
     -v "${NATS_DIR}/nats-leaf.conf:/etc/nats/nats.conf:ro" \
-    -v "${NATS_DIR}/creds/leafnode.creds:/creds/leafnode.creds:ro" \
+    -v "${NATS_DIR}/creds:/creds:ro" \
     ${NATS_CERTS_VOLUME_ARG} \
     --health-cmd='wget -q --spider http://localhost:8222/healthz || exit 1' \
     --health-interval=10s \
@@ -852,6 +982,68 @@ log "NATS Leaf Node started. Waiting for connection to hub..."
 sleep 5
 NATS_LEAF_STATUS=$(sudo docker logs nats-leaf 2>&1 | tail -5)
 echo "$NATS_LEAF_STATUS"
+
+# ============================================================
+# TENANT JWT AUTO-UPDATER AGENT (Zero-Downtime Rotation)
+# ============================================================
+log "Installing Tenant JWT Auto-Updater Agent..."
+AGENT_DIR="${NATS_DIR}/agent"
+AGENT_DEST="${AGENT_DIR}/tenant_jwt_agent.py"
+AGENT_URL="https://raw.githubusercontent.com/sguresearcher/IHP-Honeypot/main/tenant_jwt_agent.py"
+
+sudo mkdir -p "${AGENT_DIR}"
+AGENT_TMP=$(mktemp /tmp/tenant_jwt_agent.XXXXXX.py)
+if [[ -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/tenant_jwt_agent.py" ]]; then
+    cp -f "${SCRIPT_DIR}/tenant_jwt_agent.py" "$AGENT_TMP"
+    log "Using local tenant_jwt_agent.py from ${SCRIPT_DIR}."
+else
+    log "Downloading tenant_jwt_agent.py from ${AGENT_URL}..."
+    curl -fsSL --max-time 20 -o "$AGENT_TMP" "$AGENT_URL" || {
+        rm -f "$AGENT_TMP"
+        die "Failed to download tenant_jwt_agent.py from ${AGENT_URL}."
+    }
+fi
+
+if ! command -v python3 &>/dev/null; then
+    sudo apt-get update -y >/dev/null && sudo apt-get install -y python3 >/dev/null || {
+        rm -f "$AGENT_TMP"
+        die "python3 is required for tenant_jwt_agent.py."
+    }
+fi
+
+if ! python3 -m py_compile "$AGENT_TMP" 2>/dev/null; then
+    rm -f "$AGENT_TMP"
+    die "Downloaded/local tenant_jwt_agent.py failed Python syntax validation."
+fi
+
+sudo install -m 0755 -o root -g root "$AGENT_TMP" "$AGENT_DEST"
+rm -f "$AGENT_TMP"
+
+sudo tee /etc/systemd/system/nats-jwt-agent.service > /dev/null <<'AGENTUNIT'
+[Unit]
+Description=NATS Tenant JWT Auto-Updater Agent
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/nats-leaf/agent/tenant_jwt_agent.py --nats-url 127.0.0.1:4222 --creds-file /opt/nats-leaf/creds/leafnode.creds --reload-cmd "docker restart nats-leaf" --poll-interval 60
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+AGENTUNIT
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now nats-jwt-agent.service
+if systemctl is-active --quiet nats-jwt-agent.service 2>/dev/null; then
+    log "nats-jwt-agent.service is active."
+else
+    warn "nats-jwt-agent.service is not yet active — check: sudo journalctl -u nats-jwt-agent.service -n 20"
+fi
 
 # ============================================================
 # FLUENT BIT
@@ -902,6 +1094,18 @@ function reformat_timestamp(tag, timestamp, record)
 end
 EOF
 
+# Calculate dynamic disk buffer limit for Fluent Bit (~40% of available root disk, clamped 1G..10G)
+AVAIL_GB=$(df -BG --output=avail / 2>/dev/null | tail -n 1 | tr -dc '0-9' || true)
+if [[ -n "$AVAIL_GB" && "$AVAIL_GB" -gt 0 ]]; then
+    CALC_GB=$(( AVAIL_GB * 40 / 100 ))
+    (( CALC_GB < 1 )) && CALC_GB=1
+    (( CALC_GB > 10 )) && CALC_GB=10
+    FB_STORAGE_LIMIT="${CALC_GB}G"
+else
+    FB_STORAGE_LIMIT="2G"
+fi
+log "Fluent Bit filesystem buffer limit set to ${FB_STORAGE_LIMIT} (available disk: ${AVAIL_GB:-unknown}G)."
+
 # fluent-bit.conf
 sudo tee "${FB_DIR}/fluent-bit.conf" > /dev/null <<FBEOF
 [SERVICE]
@@ -909,88 +1113,87 @@ sudo tee "${FB_DIR}/fluent-bit.conf" > /dev/null <<FBEOF
     Log_Level                    info
     Parsers_File                 /fluent-bit/etc/parsers.conf
     storage.path                 /fluent-bit/state
-    storage.type                 filesystem
-    storage.total_limit_size     10G
+    storage.sync                 normal
+    storage.checksum             off
     storage.max_chunks_up        128
-    storage.pause_on_chunks_overlimit On
     storage.backlog.mem_limit    32MB
 
 [INPUT]
-    Name              tail
-    Path              /logs/cowrie/cowrie/cowrie.json
-    Tag               honeypot.cowrie.${VM_ID}
-    Parser            cowrie_json
-    DB                /fluent-bit/state/cowrie.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/cowrie/cowrie/cowrie.json
+    Tag                              honeypot.cowrie.${VM_ID}
+    Parser                           cowrie_json
+    DB                               /fluent-bit/state/cowrie.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [INPUT]
-    Name              tail
-    Path              /logs/dionaea/dionaea.json
-    Tag               honeypot.dionaea.${VM_ID}
-    Parser            dionaea_json
-    DB                /fluent-bit/state/dionaea.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/dionaea/dionaea.json
+    Tag                              honeypot.dionaea.${VM_ID}
+    Parser                           dionaea_json
+    DB                               /fluent-bit/state/dionaea.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [INPUT]
-    Name              tail
-    Path              /logs/conpot/conpot.json
-    Tag               honeypot.conpot.${VM_ID}
-    Parser            conpot_json
-    DB                /fluent-bit/state/conpot.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/conpot/conpot.json
+    Tag                              honeypot.conpot.${VM_ID}
+    Parser                           conpot_json
+    DB                               /fluent-bit/state/conpot.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [INPUT]
-    Name              tail
-    Path              /logs/elasticpot/elasticpot.json
-    Tag               honeypot.elasticpot.${VM_ID}
-    Parser            elasticpot_json
-    DB                /fluent-bit/state/elasticpot.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/elasticpot/elasticpot.json
+    Tag                              honeypot.elasticpot.${VM_ID}
+    Parser                           elasticpot_json
+    DB                               /fluent-bit/state/elasticpot.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [INPUT]
-    Name              tail
-    Path              /logs/rdpy/rdpy.log
-    Tag               honeypot.rdpy.${VM_ID}
-    DB                /fluent-bit/state/rdpy.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/rdpy/rdpy.log
+    Tag                              honeypot.rdpy.${VM_ID}
+    DB                               /fluent-bit/state/rdpy.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [INPUT]
-    Name              tail
-    Path              /logs/honeytrap/honeytrap.log
-    Tag               honeypot.honeytrap.${VM_ID}
-    Parser            honeytrap_json
-    DB                /fluent-bit/state/honeytrap.db
-    storage.type      filesystem
-    Mem_Buf_Limit     10MB
-    Buffer_Chunk_Size 512k
-    Buffer_Max_Size   512k
-    Refresh_Interval  5
-    Read_from_Head    On
+    Name                             tail
+    Path                             /logs/honeytrap/honeytrap.log
+    Tag                              honeypot.honeytrap.${VM_ID}
+    Parser                           honeytrap_json
+    DB                               /fluent-bit/state/honeytrap.db
+    storage.type                     filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                512k
+    Buffer_Max_Size                  512k
+    Refresh_Interval                 5
+    Read_from_Head                   On
 
 [FILTER]
     Name   throttle
@@ -1100,11 +1303,12 @@ sudo tee "${FB_DIR}/fluent-bit.conf" > /dev/null <<FBEOF
     Add   honeypot_type honeytrap
 
 [OUTPUT]
-    Name              nats
-    Match             *
-    Host              127.0.0.1
-    Port              4222
-    Retry_Limit       False
+    Name                     nats
+    Match                    *
+    Host                     127.0.0.1
+    Port                     4222
+    Retry_Limit              False
+    storage.total_limit_size ${FB_STORAGE_LIMIT}
 FBEOF
 
 # Pre-create cowrie log path so Fluent Bit registers inotify watch on startup
@@ -1122,6 +1326,8 @@ sudo docker run -d \
     --name fluent-bit-hp \
     --restart unless-stopped \
     --network host \
+    --log-opt max-size=20m \
+    --log-opt max-file=3 \
     -v /var/lib/docker/volumes/cowrie-var/_data/log:/logs/cowrie:ro \
     -v /var/lib/docker/volumes/dionaea/_data/var/lib/dionaea:/logs/dionaea:ro \
     -v /var/lib/docker/volumes/conpot-data/_data:/logs/conpot:ro \
@@ -1166,9 +1372,30 @@ sudo systemctl restart zabbix-agent2
 log "Zabbix Agent 2 configured: Hostname=${ZABBIX_HOSTNAME}"
 
 # ============================================================
-# HONEYPOT INACTIVITY WATCHDOG
+# LOGROTATE & HONEYPOT INACTIVITY WATCHDOG (DISK GUARD)
 # ============================================================
-step "[STEP 13/13] HONEYPOT WATCHDOG SETUP"
+step "[STEP 13/13] LOGROTATE & HONEYPOT WATCHDOG SETUP"
+
+log "Configuring logrotate for raw honeypot logs (/etc/logrotate.d/honeypot-logs)..."
+sudo tee /etc/logrotate.d/honeypot-logs > /dev/null <<'LOGROTATE_EOF'
+/var/lib/docker/volumes/cowrie-var/_data/log/cowrie/cowrie.json
+/var/lib/docker/volumes/dionaea/_data/var/lib/dionaea/dionaea.json
+/var/lib/docker/volumes/conpot-data/_data/conpot.json
+/var/lib/docker/volumes/elasticpot/_data/elasticpot.json
+/var/lib/docker/volumes/rdpy/_data/rdpy.log
+/var/lib/docker/volumes/honeytrap-data/_data/honeytrap.log
+{
+    daily
+    maxsize 100M
+    rotate 5
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+LOGROTATE_EOF
+sudo chmod 644 /etc/logrotate.d/honeypot-logs
 
 WATCHDOG_DIR="/opt/honeypot-watchdog"
 WATCHDOG_SCRIPT="${WATCHDOG_DIR}/honeypot-watchdog.sh"
@@ -1185,21 +1412,31 @@ sudo tee "${WATCHDOG_SCRIPT}" > /dev/null << 'WATCHDOG_EOF'
 # Safe against restart loops via container uptime grace period.
 # Supported containers: cowrie-hp, dionaea-hp, rdpy-hp,
 #                       elasticpot-hp, honeytrap-hp, conpot-hp
-# Auxiliary checks:     fluent-bit-hp, nats-leaf
+# Auxiliary checks:     fluent-bit-hp, nats-leaf, nats-jwt-agent.service
+# Disk Guard:           Enforces disk quota (85% -> 75% oldest-first cleanup)
 # ============================================================
 
 set -euo pipefail
 
+# Default configuration
 DEFAULT_TIMEOUT=10800 # 3 hours in seconds
 TIMEOUT_SECS="${WATCHDOG_TIMEOUT:-$DEFAULT_TIMEOUT}"
 LOG_FILE="/var/log/honeypot-watchdog.log"
 LOCK_FILE="/var/lock/honeypot-watchdog.lock"
 MAX_LOG_SIZE=5242880 # 5 MB
+DISK_HIGH_WATERMARK="${WATCHDOG_DISK_HIGH:-85}"
+DISK_TARGET_WATERMARK="${WATCHDOG_DISK_TARGET:-75}"
+FB_STATE_DIR="${WATCHDOG_FB_STATE_DIR:-/opt/fluent-bit-hp/state}"
+LOGROTATE_CONF="${WATCHDOG_LOGROTATE_CONF:-/etc/logrotate.d/honeypot-logs}"
+DISK_ROOT_PATH="${WATCHDOG_DISK_ROOT:-/}"
 
+# Mode flags
 DRY_RUN=false
 STATUS_ONLY=false
 VERBOSE=false
 
+# Honeypot definitions:
+# Format: "CONTAINER_NAME:DISPLAY_NAME:DOCKER_VOLUME:RELATIVE_LOG_PATH"
 HONEYPOTS=(
     "cowrie-hp:Cowrie:cowrie-var:log/cowrie/cowrie.json"
     "dionaea-hp:Dionaea:dionaea:var/lib/dionaea/dionaea.json"
@@ -1209,7 +1446,10 @@ HONEYPOTS=(
     "conpot-hp:Conpot:conpot-data:conpot.json"
 )
 
+# Auxiliary pipeline containers to ensure running
 AUX_CONTAINERS=("fluent-bit-hp" "nats-leaf")
+
+# --- Helpers ---
 
 log_msg() {
     local timestamp
@@ -1218,6 +1458,7 @@ log_msg() {
     if [ "$STATUS_ONLY" = false ] || [ "$VERBOSE" = true ]; then
         echo "$line"
     fi
+    # Append to log file if directory is writable
     if [ -w "$(dirname "$LOG_FILE" 2>/dev/null || echo /tmp)" ]; then
         echo "$line" >> "$LOG_FILE" 2>/dev/null || true
     fi
@@ -1247,6 +1488,7 @@ docker_cmd() {
     elif sudo -n true 2>/dev/null; then
         sudo docker "$@"
     else
+        # If interactive terminal, allow sudo prompt
         if [ -t 0 ]; then
             sudo docker "$@"
         else
@@ -1260,6 +1502,7 @@ iso_to_epoch() {
     local iso="$1"
     [ -z "$iso" ] && echo "0" && return
 
+    # Try GNU date (standard on Ubuntu)
     local epoch
     epoch=$(date -d "$iso" +%s 2>/dev/null || true)
     if [ -n "$epoch" ]; then
@@ -1267,6 +1510,7 @@ iso_to_epoch() {
         return
     fi
 
+    # Fallback to python3
     if command -v python3 &>/dev/null; then
         epoch=$(python3 -c "import datetime, sys; s = sys.argv[1][:19]; print(int(datetime.datetime.strptime(s, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc).timestamp()))" "$iso" 2>/dev/null || true)
         if [ -n "$epoch" ]; then
@@ -1275,6 +1519,7 @@ iso_to_epoch() {
         fi
     fi
 
+    # Fallback to BSD date
     local clean="${iso%%.*}"
     epoch=$(date -u -j -f "%Y-%m-%dT%H:%M:%S" "$clean" +%s 2>/dev/null || true)
     if [ -n "$epoch" ]; then
@@ -1327,10 +1572,180 @@ get_log_path() {
     echo "${mountpoint}/${rel_path}"
 }
 
+get_disk_usage_pct() {
+    local target="${DISK_ROOT_PATH:-/}"
+    local pct
+    pct=$(df -P "$target" 2>/dev/null | awk 'NR==2 {gsub("%",""); print $5}' || true)
+    if [[ "$pct" =~ ^[0-9]+$ ]]; then
+        echo "$pct"
+    else
+        echo "0"
+    fi
+}
+
+get_agent_status() {
+    if [ ! -f /etc/systemd/system/nats-jwt-agent.service ] && ! systemctl list-unit-files nats-jwt-agent.service 2>/dev/null | grep -q nats-jwt-agent; then
+        echo "not-installed"
+        return
+    fi
+    if systemctl is-active --quiet nats-jwt-agent.service 2>/dev/null; then
+        echo "active"
+    else
+        systemctl is-active nats-jwt-agent.service 2>/dev/null || echo "inactive"
+    fi
+}
+
+enforce_disk_quota() {
+    local agent_status
+    agent_status=$(get_agent_status)
+    local usage
+    usage=$(get_disk_usage_pct)
+
+    if [ "$STATUS_ONLY" = true ]; then
+        echo "-----------------------------------------------------------------------------------------------------"
+        echo "DISK & AGENT STATUS:"
+        printf "%-25s %-12s (threshold: %s%%, target: %s%%)\n" "Root Disk Usage (/):" "${usage}%" "$DISK_HIGH_WATERMARK" "$DISK_TARGET_WATERMARK"
+        printf "%-25s %-12s\n" "nats-jwt-agent.service:" "$agent_status"
+        return 0
+    fi
+
+    # 1. Ensure nats-jwt-agent.service is active when installed
+    if [ "$agent_status" != "not-installed" ] && [ "$agent_status" != "active" ]; then
+        log_msg "[ALERT] nats-jwt-agent.service is $agent_status! Starting service..."
+        if [ "$DRY_RUN" = false ]; then
+            if [ "$(id -u)" -eq 0 ]; then
+                systemctl restart nats-jwt-agent.service 2>/dev/null || systemctl start nats-jwt-agent.service 2>/dev/null || true
+            elif sudo -n true 2>/dev/null; then
+                sudo systemctl restart nats-jwt-agent.service 2>/dev/null || sudo systemctl start nats-jwt-agent.service 2>/dev/null || true
+            fi
+        else
+            log_msg "[DRY-RUN] Would restart nats-jwt-agent.service"
+        fi
+    fi
+
+    # 2. Check root disk high-watermark
+    if [ "$usage" -lt "$DISK_HIGH_WATERMARK" ]; then
+        if [ "$VERBOSE" = true ]; then
+            log_msg "[OK] Disk usage ${usage}% < high-watermark ${DISK_HIGH_WATERMARK}%."
+        fi
+        return 0
+    fi
+
+    log_msg "[DISK-GUARD] Root filesystem usage is ${usage}% (>= ${DISK_HIGH_WATERMARK}%). Cleaning oldest data down to <= ${DISK_TARGET_WATERMARK}%..."
+
+    # Phase 1: Run logrotate (copytruncate + compress) to reclaim space safely
+    if [ -f "$LOGROTATE_CONF" ] && command -v logrotate &>/dev/null; then
+        if [ "$DRY_RUN" = false ]; then
+            log_msg "[DISK-GUARD] Phase 1: Running logrotate -f $LOGROTATE_CONF"
+            if [ "$(id -u)" -eq 0 ]; then
+                logrotate -f "$LOGROTATE_CONF" 2>/dev/null || true
+            elif sudo -n true 2>/dev/null; then
+                sudo logrotate -f "$LOGROTATE_CONF" 2>/dev/null || true
+            fi
+            usage=$(get_disk_usage_pct)
+            if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%) after logrotate."
+                return 0
+            fi
+        else
+            log_msg "[DRY-RUN] Phase 1: Would run logrotate -f $LOGROTATE_CONF"
+        fi
+    fi
+
+    # Collect existing log directories and active log paths from HONEYPOTS[@]
+    local -a log_dirs=()
+    local -a active_logs=()
+    local entry volume rel_path lp ld
+    for entry in "${HONEYPOTS[@]}"; do
+        IFS=":" read -r _ _ volume rel_path <<< "$entry"
+        lp=$(get_log_path "$volume" "$rel_path")
+        active_logs+=("$lp")
+        ld=$(dirname "$lp")
+        if [ -d "$ld" ]; then
+            log_dirs+=("$ld")
+        fi
+    done
+
+    # Phase 2: Delete rotated/compressed honeypot archives oldest-first
+    if [ "${#log_dirs[@]}" -gt 0 ]; then
+        local archives
+        archives=$(find "${log_dirs[@]}" -maxdepth 1 -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.[0-9][0-9]' -o -name '*.old' -o -name '*.log.*' -o -name '*.json.*' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{$1=""; sub(/^ /,""); print}' || true)
+        if [ -n "$archives" ]; then
+            while IFS= read -r fpath; do
+                [ -n "$fpath" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 2: Would remove oldest archive $fpath"
+                else
+                    rm -f -- "$fpath" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 2: Removed oldest archive $fpath"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$archives"
+        fi
+    fi
+
+    # Phase 3: Delete oldest Fluent Bit filesystem chunk files (*.flb ONLY; NEVER delete *.db* SQLite state DBs)
+    if [ "$usage" -ge "$DISK_HIGH_WATERMARK" ] && [ -d "$FB_STATE_DIR" ]; then
+        local chunks
+        chunks=$(find "$FB_STATE_DIR" -type f -name '*.flb' -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{$1=""; sub(/^ /,""); print}' || true)
+        if [ -n "$chunks" ]; then
+            while IFS= read -r cpath; do
+                [ -n "$cpath" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 3: Would remove oldest Fluent Bit chunk $cpath"
+                else
+                    rm -f -- "$cpath" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 3: Removed oldest Fluent Bit chunk $cpath"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$chunks"
+        fi
+    fi
+
+    # Phase 4: Last resort - truncate largest active honeypot logs in place (preserving inode/permissions)
+    if [ "$usage" -ge "$DISK_HIGH_WATERMARK" ] && [ "${#active_logs[@]}" -gt 0 ]; then
+        local -a existing_logs=()
+        for lp in "${active_logs[@]}"; do
+            [ -f "$lp" ] && existing_logs+=("$lp")
+        done
+        if [ "${#existing_logs[@]}" -gt 0 ]; then
+            local sorted_active
+            sorted_active=$(stat -c '%s %n' "${existing_logs[@]}" 2>/dev/null | sort -nr | awk '{$1=""; sub(/^ /,""); print}' || true)
+            while IFS= read -r lp; do
+                [ -n "$lp" ] || continue
+                if [ "$DRY_RUN" = true ]; then
+                    log_msg "[DRY-RUN] Phase 4: Would truncate active log $lp"
+                else
+                    truncate -s 0 "$lp" 2>/dev/null || true
+                    log_msg "[DISK-GUARD] Phase 4: Truncated active log $lp to preserve disk space"
+                    usage=$(get_disk_usage_pct)
+                    if [ "$usage" -le "$DISK_TARGET_WATERMARK" ]; then
+                        log_msg "[DISK-GUARD] Disk usage reduced to ${usage}% (<= ${DISK_TARGET_WATERMARK}%)."
+                        return 0
+                    fi
+                fi
+            done <<< "$sorted_active"
+        fi
+    fi
+
+    usage=$(get_disk_usage_pct)
+    if [ "$DRY_RUN" = false ] && [ "$usage" -ge "$DISK_HIGH_WATERMARK" ]; then
+        log_msg "[DISK-GUARD] Warning: Disk usage remains at ${usage}% after cleanup (non-honeypot files may be consuming space)."
+    fi
+}
+
 print_help() {
     cat <<EOF
 Honeypot Inactivity Watchdog v1.0
-Usage: \$(basename "\$0") [OPTIONS]
+Usage: $(basename "$0") [OPTIONS]
 
 Monitors honeypot Docker containers and automatically restarts any container
 that has been inactive (no new logs written) for longer than the timeout period (default: 3 hours).
@@ -1344,10 +1759,12 @@ Options:
   -v, --verbose             Enable verbose output.
   -h, --help                Show this help message.
 
-Log file: \$LOG_FILE
+Log file: $LOG_FILE
 Systemd timer: honeypot-watchdog.timer
 EOF
 }
+
+# --- Systemd Installation ---
 
 install_systemd() {
     echo "Installing Honeypot Watchdog systemd service and timer..."
@@ -1355,15 +1772,17 @@ install_systemd() {
     local script_dest="/usr/local/bin/honeypot-watchdog.sh"
     local symlink_dest="/usr/local/bin/honeypot-watchdog"
 
-    if [ "\$(id -u)" -ne 0 ]; then
+    if [ "$(id -u)" -ne 0 ]; then
         echo "Error: Installation requires root/sudo privileges." >&2
         exit 1
     fi
 
-    cp -f "\$0" "\$script_dest"
-    chmod 755 "\$script_dest"
-    ln -sf "\$script_dest" "\$symlink_dest"
+    # Copy script to /usr/local/bin
+    cp -f "$0" "$script_dest"
+    chmod 755 "$script_dest"
+    ln -sf "$script_dest" "$symlink_dest"
 
+    # Create systemd service
     cat <<EOF > /etc/systemd/system/honeypot-watchdog.service
 [Unit]
 Description=Honeypot Inactivity Watchdog (3-hour inactivity restart)
@@ -1372,11 +1791,12 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=\$script_dest
+ExecStart=$script_dest
 StandardOutput=journal
 StandardError=journal
 EOF
 
+    # Create systemd timer
     cat <<EOF > /etc/systemd/system/honeypot-watchdog.timer
 [Unit]
 Description=Periodic check for honeypot inactivity
@@ -1391,6 +1811,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+    # Reload systemd and enable timer
     systemctl daemon-reload
     systemctl enable honeypot-watchdog.timer
     systemctl restart honeypot-watchdog.timer
@@ -1404,7 +1825,7 @@ EOF
 
 uninstall_systemd() {
     echo "Uninstalling Honeypot Watchdog..."
-    if [ "\$(id -u)" -ne 0 ]; then
+    if [ "$(id -u)" -ne 0 ]; then
         echo "Error: Uninstallation requires root/sudo privileges." >&2
         exit 1
     fi
@@ -1421,9 +1842,11 @@ uninstall_systemd() {
     echo "Honeypot Watchdog uninstalled successfully."
 }
 
+# --- Main Watchdog Logic ---
+
 run_watchdog() {
     local now
-    now=\$(date +%s)
+    now=$(date +%s)
 
     rotate_log
 
@@ -1433,156 +1856,170 @@ run_watchdog() {
     local stopped_count=0
     local missing_count=0
 
-    if [ "\$STATUS_ONLY" = true ]; then
+    if [ "$STATUS_ONLY" = true ]; then
         echo "====================================================================================================="
         printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "CONTAINER" "STATUS" "UPTIME" "LAST DATA (MTIME)" "INACTIVE FOR" "ACTION / STATE"
         echo "====================================================================================================="
     fi
 
-    for entry in "\${HONEYPOTS[@]}"; do
-        IFS=":" read -r container_name display_name volume rel_path <<< "\$entry"
+    for entry in "${HONEYPOTS[@]}"; do
+        IFS=":" read -r container_name display_name volume rel_path <<< "$entry"
         local log_path
-        log_path=\$(get_log_path "\$volume" "\$rel_path")
+        log_path=$(get_log_path "$volume" "$rel_path")
 
+        # 1. Check if container exists
         local exists
-        exists=\$(docker_cmd ps -a --filter "name=^/\${container_name}\$" --format '{{.Names}}' 2>/dev/null || true)
-        if [ -z "\$exists" ]; then
-            if [ "\$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
+        exists=$(docker_cmd ps -a --filter "name=^/${container_name}$" --format '{{.Names}}' 2>/dev/null || true)
+        if [ -z "$exists" ]; then
+            if [ "$STATUS_ONLY" = true ]; then
+                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
             else
-                log_msg "[WARN] Container \$container_name not found on host."
+                log_msg "[WARN] Container $container_name not found on host."
             fi
-            missing_count=\$(( missing_count + 1 ))
+            missing_count=$(( missing_count + 1 ))
             continue
         fi
 
+        # 2. Check container status
         local c_status
-        c_status=\$(docker_cmd inspect --format '{{.State.Status}}' "\$container_name" 2>/dev/null || echo "unknown")
+        c_status=$(docker_cmd inspect --format '{{.State.Status}}' "$container_name" 2>/dev/null || echo "unknown")
 
-        if [ "\$c_status" != "running" ]; then
-            stopped_count=\$(( stopped_count + 1 ))
-            if [ "\$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$container_name" "\$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
+        if [ "$c_status" != "running" ]; then
+            stopped_count=$(( stopped_count + 1 ))
+            if [ "$STATUS_ONLY" = true ]; then
+                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
             else
-                log_msg "[ALERT] Container \$container_name is not running (status: \$c_status). Starting container..."
-                if [ "\$DRY_RUN" = false ]; then
-                    docker_cmd start "\$container_name" || docker_cmd restart "\$container_name"
-                    log_msg "[OK] Container \$container_name started."
+                log_msg "[ALERT] Container $container_name is not running (status: $c_status). Starting container..."
+                if [ "$DRY_RUN" = false ]; then
+                    docker_cmd start "$container_name" || docker_cmd restart "$container_name"
+                    log_msg "[OK] Container $container_name started."
                 else
-                    log_msg "[DRY-RUN] Would start container \$container_name"
+                    log_msg "[DRY-RUN] Would start container $container_name"
                 fi
-                restart_count=\$(( restart_count + 1 ))
+                restart_count=$(( restart_count + 1 ))
             fi
             continue
         fi
 
+        # 3. Check container uptime
         local started_at
-        started_at=\$(docker_cmd inspect --format '{{.State.StartedAt}}' "\$container_name" 2>/dev/null || echo "")
+        started_at=$(docker_cmd inspect --format '{{.State.StartedAt}}' "$container_name" 2>/dev/null || echo "")
         local start_epoch
-        start_epoch=\$(iso_to_epoch "\$started_at")
+        start_epoch=$(iso_to_epoch "$started_at")
         local uptime=0
-        if [ "\$start_epoch" -gt 0 ]; then
-            uptime=\$(( now - start_epoch ))
-            [ "\$uptime" -lt 0 ] && uptime=0
+        if [ "$start_epoch" -gt 0 ]; then
+            uptime=$(( now - start_epoch ))
+            [ "$uptime" -lt 0 ] && uptime=0
         fi
 
+        # 4. Check log file mtime
         local file_mtime
-        file_mtime=\$(get_file_mtime "\$log_path")
+        file_mtime=$(get_file_mtime "$log_path")
         local mtime_str="No data yet"
         local inactive_secs=-1
 
-        if [ "\$file_mtime" -gt 0 ]; then
-            mtime_str=\$(date -d "@\$file_mtime" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || date -r "\$file_mtime" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "\$file_mtime")
-            inactive_secs=\$(( now - file_mtime ))
-            [ "\$inactive_secs" -lt 0 ] && inactive_secs=0
+        if [ "$file_mtime" -gt 0 ]; then
+            mtime_str=$(date -d "@$file_mtime" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || date -r "$file_mtime" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$file_mtime")
+            inactive_secs=$(( now - file_mtime ))
+            [ "$inactive_secs" -lt 0 ] && inactive_secs=0
         fi
 
-        if [ "\$uptime" -lt "\$TIMEOUT_SECS" ]; then
-            grace_count=\$(( grace_count + 1 ))
+        # 5. Evaluate restart condition
+        # GRACE PERIOD: If container has been running for less than TIMEOUT_SECS,
+        # do NOT restart it (prevents infinite restart loop after fresh reboot/restart).
+        if [ "$uptime" -lt "$TIMEOUT_SECS" ]; then
+            grace_count=$(( grace_count + 1 ))
             local inactive_fmt="-"
-            [ "\$inactive_secs" -ge 0 ] && inactive_fmt=\$(format_duration "\$inactive_secs")
-            if [ "\$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$container_name" "running" "\$(format_duration "\$uptime")" "\$mtime_str" "\$inactive_fmt" "GRACE PERIOD (<$(format_duration "\$TIMEOUT_SECS"))"
-            elif [ "\$VERBOSE" = true ]; then
-                log_msg "[INFO] Container \$container_name in grace period (uptime \$(format_duration "\$uptime") < \$(format_duration "\$TIMEOUT_SECS"))"
+            [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
+            if [ "$STATUS_ONLY" = true ]; then
+                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "GRACE PERIOD (<$(format_duration "$TIMEOUT_SECS"))"
+            elif [ "$VERBOSE" = true ]; then
+                log_msg "[INFO] Container $container_name in grace period (uptime $(format_duration "$uptime") < $(format_duration "$TIMEOUT_SECS"))"
             fi
             continue
         fi
 
+        # Container uptime is >= TIMEOUT_SECS: check data inactivity
         local needs_restart=false
         local reason=""
 
-        if [ "\$file_mtime" -eq 0 ]; then
+        if [ "$file_mtime" -eq 0 ]; then
             needs_restart=true
-            reason="Log file missing or empty after running \$(format_duration "\$uptime")"
-        elif [ "\$inactive_secs" -ge "\$TIMEOUT_SECS" ]; then
+            reason="Log file missing or empty after running $(format_duration "$uptime")"
+        elif [ "$inactive_secs" -ge "$TIMEOUT_SECS" ]; then
             needs_restart=true
-            reason="No new data written for \$(format_duration "\$inactive_secs") (threshold: \$(format_duration "\$TIMEOUT_SECS"))"
+            reason="No new data written for $(format_duration "$inactive_secs") (threshold: $(format_duration "$TIMEOUT_SECS"))"
         fi
 
-        if [ "\$needs_restart" = true ]; then
-            restart_count=\$(( restart_count + 1 ))
-            if [ "\$STATUS_ONLY" = true ]; then
+        if [ "$needs_restart" = true ]; then
+            restart_count=$(( restart_count + 1 ))
+            if [ "$STATUS_ONLY" = true ]; then
                 local inactive_fmt="never"
-                [ "\$inactive_secs" -ge 0 ] && inactive_fmt=\$(format_duration "\$inactive_secs")
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$container_name" "running" "\$(format_duration "\$uptime")" "\$mtime_str" "\$inactive_fmt" "RESTART NEEDED"
+                [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
+                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "RESTART NEEDED"
             else
-                log_msg "[TRIGGER] Container \$container_name: \$reason. Restarting container..."
-                if [ "\$DRY_RUN" = false ]; then
-                    if docker_cmd restart "\$container_name"; then
-                        log_msg "[OK] Container \$container_name restarted successfully."
+                log_msg "[TRIGGER] Container $container_name: $reason. Restarting container..."
+                if [ "$DRY_RUN" = false ]; then
+                    if docker_cmd restart "$container_name"; then
+                        log_msg "[OK] Container $container_name restarted successfully."
                     else
-                        log_msg "[ERROR] Failed to restart container \$container_name"
+                        log_msg "[ERROR] Failed to restart container $container_name"
                     fi
                 else
-                    log_msg "[DRY-RUN] Would restart container \$container_name"
+                    log_msg "[DRY-RUN] Would restart container $container_name"
                 fi
             fi
         else
-            healthy_count=\$(( healthy_count + 1 ))
-            if [ "\$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$container_name" "running" "\$(format_duration "\$uptime")" "\$mtime_str" "\$(format_duration "\$inactive_secs")" "HEALTHY (Active)"
-            elif [ "\$VERBOSE" = true ]; then
-                log_msg "[OK] Container \$container_name is healthy (last data \$(format_duration "\$inactive_secs") ago)"
+            healthy_count=$(( healthy_count + 1 ))
+            if [ "$STATUS_ONLY" = true ]; then
+                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$(format_duration "$inactive_secs")" "HEALTHY (Active)"
+            elif [ "$VERBOSE" = true ]; then
+                log_msg "[OK] Container $container_name is healthy (last data $(format_duration "$inactive_secs") ago)"
             fi
         fi
     done
 
-    if [ "\$STATUS_ONLY" = true ]; then
+    # Check auxiliary pipeline containers
+    if [ "$STATUS_ONLY" = true ]; then
         echo "-----------------------------------------------------------------------------------------------------"
         echo "AUXILIARY PIPELINE CONTAINERS:"
     fi
 
-    for aux in "\${AUX_CONTAINERS[@]}"; do
+    for aux in "${AUX_CONTAINERS[@]}"; do
         local aux_status
-        aux_status=\$(docker_cmd inspect --format '{{.State.Status}}' "\$aux" 2>/dev/null || echo "not found")
-        if [ "\$STATUS_ONLY" = true ]; then
-            printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "\$aux" "\$aux_status" "-" "-" "-" "\$([ "\$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
-        elif [ "\$aux_status" != "running" ]; then
-            log_msg "[ALERT] Pipeline container \$aux is \$aux_status! Starting container..."
-            if [ "\$DRY_RUN" = false ]; then
-                docker_cmd start "\$aux" 2>/dev/null || docker_cmd restart "\$aux" 2>/dev/null || true
+        aux_status=$(docker_cmd inspect --format '{{.State.Status}}' "$aux" 2>/dev/null || echo "not found")
+        if [ "$STATUS_ONLY" = true ]; then
+            printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$aux" "$aux_status" "-" "-" "-" "$([ "$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
+        elif [ "$aux_status" != "running" ]; then
+            log_msg "[ALERT] Pipeline container $aux is $aux_status! Starting container..."
+            if [ "$DRY_RUN" = false ]; then
+                docker_cmd start "$aux" 2>/dev/null || docker_cmd restart "$aux" 2>/dev/null || true
             else
-                log_msg "[DRY-RUN] Would start container \$aux"
+                log_msg "[DRY-RUN] Would start container $aux"
             fi
         fi
     done
 
-    if [ "\$STATUS_ONLY" = true ]; then
+    # Check JWT auto-updater agent & enforce disk quota (85% -> 75% oldest-first)
+    enforce_disk_quota
+
+    if [ "$STATUS_ONLY" = true ]; then
         echo "====================================================================================================="
-        echo "Summary: \$healthy_count healthy, \$grace_count in grace period, \$restart_count needs restart, \$stopped_count stopped, \$missing_count missing."
-        echo "Inactivity Threshold: \$(format_duration "\$TIMEOUT_SECS")"
+        echo "Summary: $healthy_count healthy, $grace_count in grace period, $restart_count needs restart, $stopped_count stopped, $missing_count missing."
+        echo "Inactivity Threshold: $(format_duration "$TIMEOUT_SECS")"
     else
-        if [ "\$restart_count" -eq 0 ] && [ "\$stopped_count" -eq 0 ]; then
-            log_msg "[HEARTBEAT] All honeypots checked: healthy (\$healthy_count), grace period (\$grace_count). No restarts required."
+        if [ "$restart_count" -eq 0 ] && [ "$stopped_count" -eq 0 ]; then
+            log_msg "[HEARTBEAT] All honeypots checked: healthy ($healthy_count), grace period ($grace_count). No restarts required."
         else
-            log_msg "[SUMMARY] Watchdog run complete: \$restart_count container(s) restarted, \$stopped_count stopped container(s) handled."
+            log_msg "[SUMMARY] Watchdog run complete: $restart_count container(s) restarted, $stopped_count stopped container(s) handled."
         fi
     fi
 }
 
-while [[ \$# -gt 0 ]]; do
-    case "\$1" in
+# --- CLI Argument Parsing ---
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --status|status)
             STATUS_ONLY=true
             shift
@@ -1593,8 +2030,8 @@ while [[ \$# -gt 0 ]]; do
             shift
             ;;
         --timeout)
-            if [[ -n "\${2:-}" && "\$2" =~ ^[0-9]+$ ]]; then
-                TIMEOUT_SECS="\$2"
+            if [[ -n "${2:-}" && "$2" =~ ^[0-9]+$ ]]; then
+                TIMEOUT_SECS="$2"
                 shift 2
             else
                 echo "Error: --timeout requires a numeric argument (seconds)" >&2
@@ -1618,16 +2055,17 @@ while [[ \$# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            echo "Unknown option: \$1" >&2
+            echo "Unknown option: $1" >&2
             print_help
             exit 1
             ;;
     esac
 done
 
-mkdir -p "\$(dirname "\$LOCK_FILE")" 2>/dev/null || true
+# Run main logic with file lock to prevent concurrent overlapping executions
+mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
 if command -v flock &>/dev/null; then
-    exec 200>"\$LOCK_FILE"
+    exec 200>"$LOCK_FILE"
     if ! flock -n 200; then
         echo "Another instance of honeypot-watchdog is already running. Exiting."
         exit 0
@@ -1672,14 +2110,7 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable honeypot-watchdog.timer
 sudo systemctl restart honeypot-watchdog.timer
-log "Honeypot Watchdog service and timer activated (runs every 10 min, timeout 3h)."
-
-# ============================================================
-# ADDITIONAL SCRIPTS
-# ============================================================
-
-bash <(curl -s https://raw.githubusercontent.com/sguresearcher/IHP-Honeypot/main/dlplog.sh) || \
-    warn "dlplog.sh failed to run, continuing..."
+log "Honeypot Watchdog service and timer activated (runs every 10 min, timeout 3h, disk guard 85%->75%)."
 
 # ============================================================
 # FINAL STATUS
@@ -1692,7 +2123,7 @@ echo "║      HONEYPOT v2.3 — INSTALLATION DONE       ║"
 echo "╠══════════════════════════════════════════════╣"
 printf  "║  VM_ID  : %-34s║\n" "${VM_ID}"
 printf  "║  NATS   : %-34s║\n" "${NATS_HOSTS}:${NATS_PORT}"
-printf  "║  TLS    : %-34s║\n" "${NATS_TLS_ENABLED}"
+printf  "║  TLS    : %-34s║\n" "${NATS_TLS_ENABLED} (mandatory)"
 printf  "║  SSH    : %-34s║\n" "port ${NEW_SSH_PORT}"
 echo "╚══════════════════════════════════════════════╝"
 echo ""
@@ -1702,21 +2133,24 @@ echo ""
 echo "=== NATS Leaf Connection ==="
 sudo docker logs nats-leaf 2>&1 | grep -iE "(leaf|tls|error|connected)" | tail -5 || echo "  (no logs yet)"
 echo ""
-echo "=== NATS Leaf Config (TLS section) ==="
-if [[ "$NATS_TLS_ENABLED" == "true" ]]; then
-    echo "  URL scheme : ${NATS_URL_SCHEME}://"
-    echo "  CA cert    : ${NATS_DIR}/certs/ca.pem"
-    echo "  Skip verify: ${TLS_SKIP_VERIFY}"
+echo "=== NATS Leaf Config & JWT Auto-Updater Agent ==="
+echo "  URL scheme     : ${NATS_URL_SCHEME}://"
+echo "  CA cert        : ${NATS_DIR}/certs/ca.pem"
+echo "  Skip verify    : ${TLS_SKIP_VERIFY}"
+if systemctl is-active --quiet nats-jwt-agent.service 2>/dev/null; then
+    echo "  JWT Auto-Agent : active (nats-jwt-agent.service)"
 else
-    echo "  TLS: not active (plain connection)"
+    echo "  JWT Auto-Agent : inactive (check: sudo journalctl -u nats-jwt-agent.service -n 20)"
 fi
 echo ""
-echo "=== Fluent Bit Status ==="
+echo "=== Fluent Bit & Disk Protection Status ==="
+echo "  Disk buffer cap: ${FB_STORAGE_LIMIT} (oldest chunks auto-dropped if full)"
+echo "  Logrotate      : /etc/logrotate.d/honeypot-logs (maxsize 100M, rotate 5)"
 sudo docker logs fluent-bit-hp 2>&1 | tail -5 || echo "  (no logs yet)"
 echo ""
 echo "=== Watchdog Status ==="
 if systemctl is-active --quiet honeypot-watchdog.timer 2>/dev/null; then
-    echo "  Watchdog Timer: active (running every 10 minutes, timeout: 3 hours)"
+    echo "  Watchdog Timer: active (running every 10 min, inactivity 3h, disk guard 85%->75%)"
 else
     echo "  Watchdog Timer: inactive"
 fi
