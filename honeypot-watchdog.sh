@@ -6,7 +6,8 @@
 #
 # Safe against restart loops via container uptime grace period.
 # Supported containers: cowrie-hp, dionaea-hp, rdpy-hp,
-#                       elasticpot-hp, honeytrap-hp, conpot-hp
+#                       elasticpot-hp, honeytrap-hp,
+#                       redishoneypot-hp, conpot-hp
 # Auxiliary checks:     fluent-bit-hp, nats-leaf, nats-jwt-agent.service
 # Disk Guard:           Enforces disk quota (85% -> 75% oldest-first cleanup)
 # ============================================================
@@ -38,6 +39,7 @@ HONEYPOTS=(
     "rdpy-hp:RDPy:rdpy:rdpy.log"
     "elasticpot-hp:Elasticpot:elasticpot:elasticpot.json"
     "honeytrap-hp:Honeytrap:honeytrap-data:honeytrap.log"
+    "redishoneypot-hp:RedisHoneyPot:redishoneypot-data:redishoneypot.log"
     "conpot-hp:Conpot:conpot-data:conpot.json"
 )
 
@@ -453,7 +455,7 @@ run_watchdog() {
 
     if [ "$STATUS_ONLY" = true ]; then
         echo "====================================================================================================="
-        printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "CONTAINER" "STATUS" "UPTIME" "LAST DATA (MTIME)" "INACTIVE FOR" "ACTION / STATE"
+        printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "CONTAINER" "STATUS" "UPTIME" "LAST DATA (MTIME)" "INACTIVE FOR" "ACTION / STATE"
         echo "====================================================================================================="
     fi
 
@@ -467,7 +469,7 @@ run_watchdog() {
         exists=$(docker_cmd ps -a --filter "name=^/${container_name}$" --format '{{.Names}}' 2>/dev/null || true)
         if [ -z "$exists" ]; then
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
             else
                 log_msg "[WARN] Container $container_name not found on host."
             fi
@@ -482,7 +484,7 @@ run_watchdog() {
         if [ "$c_status" != "running" ]; then
             stopped_count=$(( stopped_count + 1 ))
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
             else
                 log_msg "[ALERT] Container $container_name is not running (status: $c_status). Starting container..."
                 if [ "$DRY_RUN" = false ]; then
@@ -527,7 +529,7 @@ run_watchdog() {
             local inactive_fmt="-"
             [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "GRACE PERIOD (<$(format_duration "$TIMEOUT_SECS"))"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "GRACE PERIOD (<$(format_duration "$TIMEOUT_SECS"))"
             elif [ "$VERBOSE" = true ]; then
                 log_msg "[INFO] Container $container_name in grace period (uptime $(format_duration "$uptime") < $(format_duration "$TIMEOUT_SECS"))"
             fi
@@ -551,7 +553,7 @@ run_watchdog() {
             if [ "$STATUS_ONLY" = true ]; then
                 local inactive_fmt="never"
                 [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "RESTART NEEDED"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "RESTART NEEDED"
             else
                 log_msg "[TRIGGER] Container $container_name: $reason. Restarting container..."
                 if [ "$DRY_RUN" = false ]; then
@@ -567,7 +569,7 @@ run_watchdog() {
         else
             healthy_count=$(( healthy_count + 1 ))
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$(format_duration "$inactive_secs")" "HEALTHY (Active)"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$(format_duration "$inactive_secs")" "HEALTHY (Active)"
             elif [ "$VERBOSE" = true ]; then
                 log_msg "[OK] Container $container_name is healthy (last data $(format_duration "$inactive_secs") ago)"
             fi
@@ -584,7 +586,7 @@ run_watchdog() {
         local aux_status
         aux_status=$(docker_cmd inspect --format '{{.State.Status}}' "$aux" 2>/dev/null || echo "not found")
         if [ "$STATUS_ONLY" = true ]; then
-            printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$aux" "$aux_status" "-" "-" "-" "$([ "$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
+            printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$aux" "$aux_status" "-" "-" "-" "$([ "$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
         elif [ "$aux_status" != "running" ]; then
             log_msg "[ALERT] Pipeline container $aux is $aux_status! Starting container..."
             if [ "$DRY_RUN" = false ]; then

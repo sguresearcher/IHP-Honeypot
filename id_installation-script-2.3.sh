@@ -7,6 +7,7 @@
 # + TLS support untuk koneksi ke NATS Hub (CA cert)
 # + HTTPS Registry TLS (CA cert khusus /etc/docker/certs.d, tanpa insecure-registries)
 # + Zero-Downtime NATS JWT Auto-Rotation Agent (tenant_jwt_agent.py)
+# + RedisHoneyPot (port 6379/tcp, dipindahkan dari Honeytrap)
 # + Automated Watchdog, Logrotate & Disk Guard (85% -> 75%)
 # + Single-phase install — tidak perlu reboot
 # ============================================================
@@ -364,8 +365,6 @@ fi
 
 log "TLS diwajibkan (URL scheme: ${NATS_URL_SCHEME}://, verifikasi CA ketat aktif)."
 
-
-
 # ============================================================
 # ZABBIX CONFIGURATION
 # ============================================================
@@ -613,8 +612,8 @@ data = {}
 if os.path.exists(path):
     with open(path, "r", encoding="utf-8") as f:
         orig_raw = f.read()
-    if orig_raw.strip():
-        data = json.loads(orig_raw)
+        if orig_raw.strip():
+            data = json.loads(orig_raw)
 
 updated = json.loads(json.dumps(data))
 
@@ -728,7 +727,7 @@ fi
 step "[STEP 7/13] PULL HONEYPOT DOCKER IMAGES"
 
 IMAGES=(
-    "cowrie" "conpot" "rdpy" "elasticpot" "dionaea" "honeytrap"
+    "cowrie" "conpot" "rdpy" "elasticpot" "dionaea" "honeytrap" "redishoneypot"
 )
 
 log "Pulling honeypot images..."
@@ -746,7 +745,7 @@ done
 # ============================================================
 step "[STEP 8/13] MEMBUAT DOCKER VOLUMES"
 
-VOLUMES=("cowrie-var" "cowrie-etc" "gridpot" "elasticpot" "dionaea" "honeytrap-data" "conpot-data" "rdpy")
+VOLUMES=("cowrie-var" "cowrie-etc" "gridpot" "elasticpot" "dionaea" "honeytrap-data" "conpot-data" "rdpy" "redishoneypot-data")
 
 log "Membuat Docker volumes..."
 for vol in "${VOLUMES[@]}"; do
@@ -759,6 +758,10 @@ for vol in "${VOLUMES[@]}"; do
 done
 
 sudo mkdir -p /var/lib/docker/volumes/rdpy/_data
+# Pre-create log & set UID/GID 65532:65532 (distroless nonroot) untuk RedisHoneyPot
+sudo mkdir -p /var/lib/docker/volumes/redishoneypot-data/_data
+sudo touch /var/lib/docker/volumes/redishoneypot-data/_data/redishoneypot.log
+sudo chown -R 65532:65532 /var/lib/docker/volumes/redishoneypot-data/_data
 
 # ============================================================
 # HONEYPOT CONTAINERS
@@ -787,6 +790,7 @@ C_DIONAEA="dionaea-hp"
 C_RDPY="rdpy-hp"
 C_ELASTICPOT="elasticpot-hp"
 C_HONEYTRAP="honeytrap-hp"
+C_REDISHONEYPOT="redishoneypot-hp"
 C_CONPOT="conpot-hp"
 
 # --- Cowrie ---
@@ -825,14 +829,32 @@ start_container "$C_ELASTICPOT" \
     "${REGISTRY_IP}/elasticpot:latest" \
     /bin/sh -c 'cd elasticpot; python3 elasticpot.py'
 
-# --- Honeytrap ---
-free_ports 2222 8545 5900 25 5037 631 389 6379
+# --- Honeytrap (port 6379 dipindahkan ke RedisHoneyPot) ---
+if container_running "$C_HONEYTRAP" && sudo docker port "$C_HONEYTRAP" 6379/tcp &>/dev/null; then
+    warn "Container ${C_HONEYTRAP} lama masih memakai port 6379. Recreating tanpa port 6379..."
+    sudo docker rm -f "$C_HONEYTRAP"
+fi
+free_ports 2222 8545 5900 25 5037 631 389
 start_container "$C_HONEYTRAP" \
     -p 2222:2222 -p 8545:8545 -p 5900:5900 -p 25:25 \
-    -p 5037:5037 -p 631:631 -p 389:389 -p 6379:6379 \
+    -p 5037:5037 -p 631:631 -p 389:389 \
     -v honeytrap-data:/home \
     -d --restart unless-stopped \
     "${REGISTRY_IP}/honeytrap:latest"
+
+# --- RedisHoneyPot ---
+free_ports 6379
+start_container "$C_REDISHONEYPOT" \
+    -p 6379:6379/tcp \
+    -v redishoneypot-data:/var/log/redishoneypot \
+    -d --read-only --cap-drop=ALL --security-opt no-new-privileges:true \
+    --memory=256m --restart unless-stopped \
+    "${REGISTRY_IP}/redishoneypot:latest" \
+    -addr 0.0.0.0:6379 -proto tcp -profile redis74 \
+    -max-clients 128 -max-command-bytes 1048576 \
+    -max-data-bytes 33554432 -max-reply-bytes 33554432 \
+    -log-file /var/log/redishoneypot/redishoneypot.log \
+    -log-stdout=false
 
 # --- Conpot ---
 free_ports 8000 10201 5020 2121 44818
@@ -1082,6 +1104,12 @@ sudo tee "${FB_DIR}/parsers.conf" > /dev/null <<'EOF'
     Format      json
     Time_Key    date
     Time_Format %Y-%m-%dT%H:%M:%S.%L
+
+[PARSER]
+    Name        redishoneypot_json
+    Format      json
+    Time_Key    timestamp
+    Time_Format %Y-%m-%dT%H:%M:%S.%LZ
 EOF
 
 # Lua reformat timestamp
@@ -1119,81 +1147,94 @@ sudo tee "${FB_DIR}/fluent-bit.conf" > /dev/null <<FBEOF
     storage.backlog.mem_limit    32MB
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/cowrie/cowrie/cowrie.json
-    Tag                              honeypot.cowrie.${VM_ID}
-    Parser                           cowrie_json
-    DB                               /fluent-bit/state/cowrie.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/cowrie/cowrie/cowrie.json
+    Tag                               honeypot.cowrie.${VM_ID}
+    Parser                            cowrie_json
+    DB                                /fluent-bit/state/cowrie.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/dionaea/dionaea.json
-    Tag                              honeypot.dionaea.${VM_ID}
-    Parser                           dionaea_json
-    DB                               /fluent-bit/state/dionaea.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/dionaea/dionaea.json
+    Tag                               honeypot.dionaea.${VM_ID}
+    Parser                            dionaea_json
+    DB                                /fluent-bit/state/dionaea.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/conpot/conpot.json
-    Tag                              honeypot.conpot.${VM_ID}
-    Parser                           conpot_json
-    DB                               /fluent-bit/state/conpot.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/conpot/conpot.json
+    Tag                               honeypot.conpot.${VM_ID}
+    Parser                            conpot_json
+    DB                                /fluent-bit/state/conpot.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/elasticpot/elasticpot.json
-    Tag                              honeypot.elasticpot.${VM_ID}
-    Parser                           elasticpot_json
-    DB                               /fluent-bit/state/elasticpot.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/elasticpot/elasticpot.json
+    Tag                               honeypot.elasticpot.${VM_ID}
+    Parser                            elasticpot_json
+    DB                                /fluent-bit/state/elasticpot.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/rdpy/rdpy.log
-    Tag                              honeypot.rdpy.${VM_ID}
-    DB                               /fluent-bit/state/rdpy.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/rdpy/rdpy.log
+    Tag                               honeypot.rdpy.${VM_ID}
+    DB                                /fluent-bit/state/rdpy.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [INPUT]
-    Name                             tail
-    Path                             /logs/honeytrap/honeytrap.log
-    Tag                              honeypot.honeytrap.${VM_ID}
-    Parser                           honeytrap_json
-    DB                               /fluent-bit/state/honeytrap.db
-    storage.type                     filesystem
+    Name                              tail
+    Path                              /logs/honeytrap/honeytrap.log
+    Tag                               honeypot.honeytrap.${VM_ID}
+    Parser                            honeytrap_json
+    DB                                /fluent-bit/state/honeytrap.db
+    storage.type                      filesystem
     storage.pause_on_chunks_overlimit Off
-    Buffer_Chunk_Size                512k
-    Buffer_Max_Size                  512k
-    Refresh_Interval                 5
-    Read_from_Head                   On
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
+
+[INPUT]
+    Name                              tail
+    Path                              /logs/redishoneypot/redishoneypot.log
+    Tag                               honeypot.redishoneypot.${VM_ID}
+    Parser                            redishoneypot_json
+    DB                                /fluent-bit/state/redishoneypot.db
+    storage.type                      filesystem
+    storage.pause_on_chunks_overlimit Off
+    Buffer_Chunk_Size                 512k
+    Buffer_Max_Size                   512k
+    Refresh_Interval                  5
+    Read_from_Head                    On
 
 [FILTER]
     Name   throttle
@@ -1302,6 +1343,17 @@ sudo tee "${FB_DIR}/fluent-bit.conf" > /dev/null <<FBEOF
     Match honeypot.honeytrap.*
     Add   honeypot_type honeytrap
 
+[FILTER]
+    Name      modify
+    Match     honeypot.redishoneypot.*
+    Rename    event      event_type
+    Rename    src_ip     src_addr
+    Rename    dest_ip    dst_addr
+    Rename    dest_port  dst_port
+    Rename    protocol   service
+    Rename    network    transport_proto
+    Add       honeypot_type redishoneypot
+
 [OUTPUT]
     Name                     nats
     Match                    *
@@ -1334,6 +1386,7 @@ sudo docker run -d \
     -v /var/lib/docker/volumes/elasticpot/_data:/logs/elasticpot:ro \
     -v /var/lib/docker/volumes/rdpy/_data:/logs/rdpy:ro \
     -v /var/lib/docker/volumes/honeytrap-data/_data:/logs/honeytrap:ro \
+    -v /var/lib/docker/volumes/redishoneypot-data/_data:/logs/redishoneypot:ro \
     -v "${FB_DIR}/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro" \
     -v "${FB_DIR}/parsers.conf:/fluent-bit/etc/parsers.conf:ro" \
     -v "${FB_DIR}/reformat-timestamp.lua:/fluent-bit/etc/reformat-timestamp.lua:ro" \
@@ -1342,8 +1395,6 @@ sudo docker run -d \
     /fluent-bit/bin/fluent-bit -c /fluent-bit/etc/fluent-bit.conf
 
 log "Fluent Bit started."
-
-
 
 # ============================================================
 # ZABBIX AGENT
@@ -1384,6 +1435,7 @@ sudo tee /etc/logrotate.d/honeypot-logs > /dev/null <<'LOGROTATE_EOF'
 /var/lib/docker/volumes/elasticpot/_data/elasticpot.json
 /var/lib/docker/volumes/rdpy/_data/rdpy.log
 /var/lib/docker/volumes/honeytrap-data/_data/honeytrap.log
+/var/lib/docker/volumes/redishoneypot-data/_data/redishoneypot.log
 {
     daily
     maxsize 100M
@@ -1411,7 +1463,8 @@ sudo tee "${WATCHDOG_SCRIPT}" > /dev/null << 'WATCHDOG_EOF'
 #
 # Safe against restart loops via container uptime grace period.
 # Supported containers: cowrie-hp, dionaea-hp, rdpy-hp,
-#                       elasticpot-hp, honeytrap-hp, conpot-hp
+#                       elasticpot-hp, honeytrap-hp,
+#                       redishoneypot-hp, conpot-hp
 # Auxiliary checks:     fluent-bit-hp, nats-leaf, nats-jwt-agent.service
 # Disk Guard:           Enforces disk quota (85% -> 75% oldest-first cleanup)
 # ============================================================
@@ -1443,6 +1496,7 @@ HONEYPOTS=(
     "rdpy-hp:RDPy:rdpy:rdpy.log"
     "elasticpot-hp:Elasticpot:elasticpot:elasticpot.json"
     "honeytrap-hp:Honeytrap:honeytrap-data:honeytrap.log"
+    "redishoneypot-hp:RedisHoneyPot:redishoneypot-data:redishoneypot.log"
     "conpot-hp:Conpot:conpot-data:conpot.json"
 )
 
@@ -1858,7 +1912,7 @@ run_watchdog() {
 
     if [ "$STATUS_ONLY" = true ]; then
         echo "====================================================================================================="
-        printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "CONTAINER" "STATUS" "UPTIME" "LAST DATA (MTIME)" "INACTIVE FOR" "ACTION / STATE"
+        printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "CONTAINER" "STATUS" "UPTIME" "LAST DATA (MTIME)" "INACTIVE FOR" "ACTION / STATE"
         echo "====================================================================================================="
     fi
 
@@ -1872,7 +1926,7 @@ run_watchdog() {
         exists=$(docker_cmd ps -a --filter "name=^/${container_name}$" --format '{{.Names}}' 2>/dev/null || true)
         if [ -z "$exists" ]; then
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "MISSING" "-" "N/A" "-" "CONTAINER NOT FOUND"
             else
                 log_msg "[WARN] Container $container_name not found on host."
             fi
@@ -1887,7 +1941,7 @@ run_watchdog() {
         if [ "$c_status" != "running" ]; then
             stopped_count=$(( stopped_count + 1 ))
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "$c_status" "-" "N/A" "-" "NEEDS START (EXITED)"
             else
                 log_msg "[ALERT] Container $container_name is not running (status: $c_status). Starting container..."
                 if [ "$DRY_RUN" = false ]; then
@@ -1932,7 +1986,7 @@ run_watchdog() {
             local inactive_fmt="-"
             [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "GRACE PERIOD (<$(format_duration "$TIMEOUT_SECS"))"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "GRACE PERIOD (<$(format_duration "$TIMEOUT_SECS"))"
             elif [ "$VERBOSE" = true ]; then
                 log_msg "[INFO] Container $container_name in grace period (uptime $(format_duration "$uptime") < $(format_duration "$TIMEOUT_SECS"))"
             fi
@@ -1956,7 +2010,7 @@ run_watchdog() {
             if [ "$STATUS_ONLY" = true ]; then
                 local inactive_fmt="never"
                 [ "$inactive_secs" -ge 0 ] && inactive_fmt=$(format_duration "$inactive_secs")
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "RESTART NEEDED"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$inactive_fmt" "RESTART NEEDED"
             else
                 log_msg "[TRIGGER] Container $container_name: $reason. Restarting container..."
                 if [ "$DRY_RUN" = false ]; then
@@ -1972,7 +2026,7 @@ run_watchdog() {
         else
             healthy_count=$(( healthy_count + 1 ))
             if [ "$STATUS_ONLY" = true ]; then
-                printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$(format_duration "$inactive_secs")" "HEALTHY (Active)"
+                printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$container_name" "running" "$(format_duration "$uptime")" "$mtime_str" "$(format_duration "$inactive_secs")" "HEALTHY (Active)"
             elif [ "$VERBOSE" = true ]; then
                 log_msg "[OK] Container $container_name is healthy (last data $(format_duration "$inactive_secs") ago)"
             fi
@@ -1989,7 +2043,7 @@ run_watchdog() {
         local aux_status
         aux_status=$(docker_cmd inspect --format '{{.State.Status}}' "$aux" 2>/dev/null || echo "not found")
         if [ "$STATUS_ONLY" = true ]; then
-            printf "%-15s %-10s %-12s %-22s %-14s %-20s\n" "$aux" "$aux_status" "-" "-" "-" "$([ "$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
+            printf "%-18s %-10s %-12s %-22s %-14s %-20s\n" "$aux" "$aux_status" "-" "-" "-" "$([ "$aux_status" = "running" ] && echo "HEALTHY" || echo "NEEDS ATTENTION")"
         elif [ "$aux_status" != "running" ]; then
             log_msg "[ALERT] Pipeline container $aux is $aux_status! Starting container..."
             if [ "$DRY_RUN" = false ]; then
@@ -2134,13 +2188,13 @@ echo "=== NATS Leaf Connection ==="
 sudo docker logs nats-leaf 2>&1 | grep -iE "(leaf|tls|error|connected)" | tail -5 || echo "  (no logs yet)"
 echo ""
 echo "=== NATS Leaf Config & JWT Auto-Updater Agent ==="
-echo "  URL scheme     : ${NATS_URL_SCHEME}://"
-echo "  CA cert        : ${NATS_DIR}/certs/ca.pem"
-echo "  Skip verify    : ${TLS_SKIP_VERIFY}"
+echo "  URL scheme    : ${NATS_URL_SCHEME}://"
+echo "  CA cert       : ${NATS_DIR}/certs/ca.pem"
+echo "  Skip verify   : ${TLS_SKIP_VERIFY}"
 if systemctl is-active --quiet nats-jwt-agent.service 2>/dev/null; then
-    echo "  JWT Auto-Agent : aktif (nats-jwt-agent.service)"
+    echo "  JWT Auto-Agent: aktif (nats-jwt-agent.service)"
 else
-    echo "  JWT Auto-Agent : tidak aktif (cek: sudo journalctl -u nats-jwt-agent.service -n 20)"
+    echo "  JWT Auto-Agent: tidak aktif (cek: sudo journalctl -u nats-jwt-agent.service -n 20)"
 fi
 echo ""
 echo "=== Status Fluent Bit & Proteksi Disk ==="
